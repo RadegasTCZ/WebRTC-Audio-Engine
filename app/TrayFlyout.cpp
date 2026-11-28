@@ -260,8 +260,10 @@ namespace
                 return ui::Dot::Alert;
             }
             if (g_noEcho) { detail = L"Sound playing \x00B7 no echo picked up"; return ui::Dot::Lit; }
-            if (g_live.aecDelayMs >= 0 && g_live.aecDelayMs < 1000)
-                _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 %d ms", Sane(g_live.echoRemovedDb, 0.0f, 99.0f), g_live.aecDelayMs);
+            // Our own measurement of where the echo sits after the reference (the room AEC3 has). Not AEC3's
+            // delay figure: that one moves in 4 ms steps and sticks, so it says little.
+            if (g_live.echoAfterRefMs > -500.0f && g_live.echoAfterRefMs < 500.0f)
+                _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 %+.0f ms", Sane(g_live.echoRemovedDb, 0.0f, 99.0f), g_live.echoAfterRefMs);
             else
                 _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB", Sane(g_live.echoRemovedDb, 0.0f, 99.0f));
             detail = buf;

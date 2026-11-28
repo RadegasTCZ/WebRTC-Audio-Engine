@@ -63,7 +63,14 @@ public:
     // shortened instead of (or before) delaying the microphone: the controller asks for a total shift and the
     // real-time side trims the queue in one step, never below the jitter floor. The shift survives re-settles.
     void SetInitialShift(int samples) noexcept { m_shiftReq.store(std::max(0, samples), std::memory_order_relaxed); }   // after Reset
-    void RequestShift(int extraSamples) noexcept { m_shiftReq.fetch_add(std::max(0, extraSamples), std::memory_order_relaxed); }
+    // + = move the reference earlier, - = give some of the shift back (the backlog is refilled to match).
+    void RequestShift(int deltaSamples) noexcept
+    {
+        int cur = m_shiftReq.load(std::memory_order_relaxed);
+        while (!m_shiftReq.compare_exchange_weak(cur, std::max(0, cur + deltaSamples), std::memory_order_relaxed))
+        {
+        }
+    }
     int RequestedShiftSamples() const noexcept { return m_shiftReq.load(std::memory_order_relaxed); }
     int ShiftSamples() const noexcept { return m_shiftPub.load(std::memory_order_relaxed); }   // applied
     int SlackSamples() const noexcept { return m_slackPub.load(std::memory_order_relaxed); }   // how much more it can move now

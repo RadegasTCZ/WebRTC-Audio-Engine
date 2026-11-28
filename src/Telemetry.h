@@ -11,8 +11,8 @@
 // real-time path; slots are claimed on non-real-time threads.
 namespace telemetry
 {
-    inline constexpr wchar_t kSectionName[] = L"Global\\WebrtcAudioEngineTelemetry5";   // 5: echo timing fields (a new name: an old tray never maps the new layout)
-    inline constexpr uint32_t kVersion = 5;
+    inline constexpr wchar_t kSectionName[] = L"Global\\WebrtcAudioEngineTelemetry6";   // 6: measured echo position (a new name: an old tray never maps the new layout)
+    inline constexpr uint32_t kVersion = 6;
     inline constexpr int kMaxSlots = 8;
     inline constexpr uint64_t kSlotStaleMs = 5000;  // a slot not updated for this long may be reused
 
@@ -34,6 +34,9 @@ namespace telemetry
         float refBacklogMs = 0;       // echo reference backlog (smoothed)
         float refTargetMs = 0;        // the backlog it aims for
         uint32_t timingCapped = 0;    // 1 = the echo came too early to line up (beyond mic delay + reference slack)
+        // Version 6 (2026-11-28)
+        float echoAfterRefMs = kNoEcho;   // our own measurement: the echo this long after the reference, as AEC3 gets it
+        static constexpr float kNoEcho = -1000.0f;   // not measured yet this stream
     };
 
     struct Slot

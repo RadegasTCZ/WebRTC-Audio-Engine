@@ -796,7 +796,7 @@ int main()
         Settings st = def; st.nsEnabled = 0; st.hpfEnabled = 0; st.lpfEnabled = 0; st.limiterEnabled = 0;
         const size_t e0 = static_cast<size_t>(48000 * 18) * kCh, e1 = static_cast<size_t>(48000 * 23) * kCh;
 
-        // a) echo 4 ms BEFORE the reference -> mic delayed ~12 ms, and the echo is removed much better.
+        // a) echo 4 ms BEFORE the reference -> mic delayed ~18 ms (the 14 ms margin), and the echo is removed much better.
         {
             auto mic = makeMic(-192, 0.0f, 0.5f);
             auto on = runTiming(mic, farEnd, st, true), off = runTiming(mic, farEnd, st, false);
@@ -805,8 +805,9 @@ int main()
             const double echo = RmsDb(raw.y, e0, e1), withAuto = RmsDb(on.y, e0, e1), without = RmsDb(off.y, e0, e1);
             std::printf("    echo -4 ms: mic delay %.1f ms + reference moved %.1f ms (%d change), latency %d -> %d; echo removed %.1f dB with vs %.1f dB without\n",
                         on.delay / 48.0, on.shift / 48.0, on.changes, on.latencyStart, on.latency, echo - withAuto, echo - without);
-            EXPECT(on.delay + on.shift >= 12 * 48 - 48 && on.delay + on.shift <= 12 * 48 + 48, "delay %.2f + shift %.2f ms, expected ~12 in total",
+            EXPECT(on.delay + on.shift >= 18 * 48 - 48 && on.delay + on.shift <= 18 * 48 + 48, "delay %.2f + shift %.2f ms, expected ~18 in total",
                    on.delay / 48.0, on.shift / 48.0);
+            EXPECT(on.shift == 0, "the reference moved %.1f ms although the mic delay alone reaches", on.shift / 48.0);
             EXPECT(on.changes == 1, "%d delay changes, expected 1", on.changes);
             EXPECT(on.latency == kLat && on.latencyStart == kLat, "latency %d (start %d), expected the fixed %d", on.latency, on.latencyStart, kLat);
             EXPECT(echo - withAuto > (echo - without) + 10.0, "automatic timing gained only %.1f dB", without - withAuto);
@@ -991,6 +992,10 @@ int main()
                     const auto ev = vp.EchoTimingTick();
                     if (ev.rateChanged)
                         std::printf("      %3d s: echo slides %+.1f ppm -> rate %+.1f ppm\n", (b + 1) / 100, ev.slidePpm, ev.ratePpm);
+                    if (ev.decision.change)
+                        std::printf("      %3d s: echo %+.1f ms -> reference moved %+.1f ms (total %.1f), mic delay %.1f ms%s\n", (b + 1) / 100,
+                                    ev.decision.rawOffsetMs, ev.decision.refShiftSamples / 48.0, ev.refShiftSamples / 48.0,
+                                    ev.decision.delaySamples / 48.0, ev.decision.capped ? " CAPPED" : "");
                 }
                 if (b == 120 * 100) { resyncsLate = vp.Sync().Resyncs(); dryLate = vp.ReferenceUnderruns(); }
                 if (b >= (kSeconds - 60) * 100)   // the last minute
@@ -1103,10 +1108,10 @@ int main()
     }
 
     {
-        std::printf("echo timing: echo 30 ms BEFORE the reference (beyond the 25 ms mic delay): the reference moves\n");
-        // Clocked, lockstep delivery, 0 ppm. The mic hears the sound the moment it played, but the reference
-        // sits in the queue, so AEC3 sees the echo about 30 ms early. Needed: about 38 ms with the margin, more
-        // than the mic delay alone can give; the reference backlog can shrink to its ~25 ms floor.
+        std::printf("echo timing: echo 24 ms BEFORE the reference (beyond the 25 ms mic delay): the reference covers the rest\n");
+        // Clocked, lockstep delivery, 0 ppm. The mic hears the sound 6 ms after it played, but the reference
+        // sits in the queue, so AEC3 sees the echo about 24 ms early. Needed: about 38 ms with the 14 ms margin:
+        // the mic delay gives its 25 ms first, the reference backlog shrinks for the other 13 (floor ~25 ms).
         Settings st = def; st.nsEnabled = 0; st.hpfEnabled = 0; st.lpfEnabled = 0; st.limiterEnabled = 0;
         constexpr int kSeconds = 90;
         const int nCap = 48000 * kSeconds;
@@ -1130,7 +1135,7 @@ int main()
             ring.Write(played.data() + static_cast<size_t>(b) * 480, 480, now);
             for (int i = 0; i < 480; ++i)
             {
-                const int t = b * 480 + i;   // heard the moment it played (an extreme case)
+                const int t = b * 480 + i - 288;   // heard 6 ms after it played (an extreme case)
                 const float v = t >= 0 ? played[static_cast<size_t>(t)] : 0.0f;
                 lp += 0.3f * (v - lp);
                 for (int c = 0; c < kCh; ++c) mic[static_cast<size_t>(i) * kCh + c] = 0.5f * lp;
@@ -1159,8 +1164,72 @@ int main()
                     vp.Sync().ShiftSamples() / 48.0, vp.MicDelaySamples() / 48.0, total, vp.Sync().TargetSamples() / 48.0,
                     vp.LatencyFrames(), removed);
         EXPECT(vp.Sync().ShiftSamples() > 0, "the reference did not move");
+        EXPECT(vp.MicDelaySamples() >= 24 * 48, "mic delay %.1f ms: it must be used up before the reference moves", vp.MicDelaySamples() / 48.0);
         EXPECT(total >= 36.0 && total <= 40.0, "total compensation %.1f ms, expected ~38", total);
         EXPECT(!capped, "still capped");
+        EXPECT(removed > 30.0, "only %.1f dB echo removed", removed);
+        EXPECT(vp.LatencyFrames() == kLat, "latency %d, expected the fixed %d", vp.LatencyFrames(), kLat);
+    }
+
+    {
+        std::printf("echo timing: a remembered reference shift that is not needed is given back\n");
+        // A stream starts with a 14 ms shift remembered from another situation, but here the echo comes 6 ms
+        // before the reference at the full backlog: the mic delay alone (20 ms) reaches the margin, so the
+        // backlog returns to 40 ms (it is what absorbs late reference packets).
+        Settings st = def; st.nsEnabled = 0; st.hpfEnabled = 0; st.lpfEnabled = 0; st.limiterEnabled = 0;
+        constexpr int kSeconds = 60;
+        const int nCap = 48000 * kSeconds;
+        std::mt19937 rng(29);
+        std::normal_distribution<float> g(0.0f, 0.1f);
+        std::vector<float> played(static_cast<size_t>(nCap) + 48000);
+        for (size_t i = 0; i < played.size(); ++i) played[i] = ((i / 24000) % 5 < 3) ? g(rng) : 0.0f;
+        ReferenceRing ring;
+        ring.Init(48000);
+        VoiceProcessor vp;
+        vp.SetReference(&ring);
+        vp.SetEchoTimingSetup(true, 0, 0.0, 14 * 48);
+        vp.Prepare(kCh, 48000, st);
+        std::vector<float> mic(480 * kCh), y(480 * kCh);
+        double echoSq = 0, outSq = 0;
+        float lp = 0;
+        int changes = 0;
+        for (int b = 0; b < nCap / 480; ++b)
+        {
+            const int64_t now = static_cast<int64_t>(b + 1) * 480;
+            ring.Write(played.data() + static_cast<size_t>(b) * 480, 480, now);
+            for (int i = 0; i < 480; ++i)
+            {
+                const int t = b * 480 + i - 1152;   // heard 24 ms after it played
+                const float v = t >= 0 ? played[static_cast<size_t>(t)] : 0.0f;
+                lp += 0.3f * (v - lp);
+                for (int c = 0; c < kCh; ++c) mic[static_cast<size_t>(i) * kCh + c] = 0.5f * lp;
+            }
+            vp.SetClock(now, 48000);
+            vp.Process(mic.data(), y.data(), 480, st);
+            if (b % 100 == 99)
+            {
+                const auto ev = vp.EchoTimingTick();
+                if (ev.decision.change)
+                {
+                    ++changes;
+                    std::printf("      %3d s: echo %+.1f ms -> reference moved %+.1f ms (total %.1f), mic delay %.1f ms\n", (b + 1) / 100,
+                                ev.decision.rawOffsetMs, ev.decision.refShiftSamples / 48.0, ev.refShiftSamples / 48.0, ev.decision.delaySamples / 48.0);
+                }
+            }
+            if (b >= (kSeconds - 30) * 100)
+                for (int i = 0; i < 480; ++i)
+                {
+                    echoSq += static_cast<double>(mic[static_cast<size_t>(i) * kCh]) * mic[static_cast<size_t>(i) * kCh];
+                    outSq += static_cast<double>(y[static_cast<size_t>(i) * kCh]) * y[static_cast<size_t>(i) * kCh];
+                }
+        }
+        const double removed = 10.0 * std::log10((echoSq + 1e-20) / (outSq + 1e-20));
+        std::printf("    reference shift %.1f ms, mic delay %.1f ms, backlog target %.1f ms, %d change(s); last 30 s %.1f dB\n",
+                    vp.Sync().ShiftSamples() / 48.0, vp.MicDelaySamples() / 48.0, vp.Sync().TargetSamples() / 48.0, changes, removed);
+        EXPECT(vp.Sync().ShiftSamples() == 0, "shift %.1f ms kept although not needed", vp.Sync().ShiftSamples() / 48.0);
+        EXPECT(vp.Sync().TargetSamples() == ReferenceSync::kStartCap, "backlog target %.1f ms, expected 40", vp.Sync().TargetSamples() / 48.0);
+        EXPECT(std::abs(vp.MicDelaySamples() - 20 * 48) <= 48, "mic delay %.1f ms, expected ~20", vp.MicDelaySamples() / 48.0);
+        EXPECT(changes == 1, "%d changes, expected 1", changes);
         EXPECT(removed > 30.0, "only %.1f dB echo removed", removed);
         EXPECT(vp.LatencyFrames() == kLat, "latency %d, expected the fixed %d", vp.LatencyFrames(), kLat);
     }

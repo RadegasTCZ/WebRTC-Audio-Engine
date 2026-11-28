@@ -337,20 +337,24 @@ VoiceProcessor::EchoTimingEvent VoiceProcessor::EchoTimingTick() noexcept
     ev.result = m_estimator->Estimate(m_t8mic.data(), m_t8ref.data());
 
     // Echo slide -> reference rate. Points only from clean spans: not while the delay controller settles,
-    // and start over after any jump of the reference (resync / dry block) or of the delay.
+    // and start over after any jump of the reference (resync / dry block / shift).
     const uint64_t guard = m_sync.Resyncs() + m_sync.DryBlocks() + m_sync.Shifts();
     if (guard != m_driftGuard) { m_drift.Clear(); m_driftGuard = guard; }
     if (ev.result.valid && !m_timing.Settling())
         m_drift.Add(static_cast<double>(m_probe->Written()) / EchoTimingProbe::kRate,
                     ev.result.offsetMs - static_cast<float>(m_timing.Delay()) / 48.0f);
 
-    ev.decision = m_timing.OnResult(ev.result, m_sync.SlackSamples());
-    if (ev.decision.refShiftSamples > 0)
+    ev.decision = m_timing.OnResult(ev.result, m_sync.SlackSamples(), m_sync.RequestedShiftSamples());
+    if (ev.decision.refShiftSamples != 0)
         m_sync.RequestShift(ev.decision.refShiftSamples);
     if (ev.decision.change)
     {
         m_micDelayTarget.store(ev.decision.delaySamples, std::memory_order_relaxed);
-        m_drift.Clear();
+        // The slide points are raw positions (the mic delay taken out), so a mic delay change does not disturb
+        // them; only a reference move does. (Clearing on every change kept a fast slide from ever being
+        // learnt: the delay stepped every 20 s and the estimator never collected its 20 s.)
+        if (ev.decision.refShiftSamples != 0)
+            m_drift.Clear();
     }
     if (++m_driftTicks >= 10)   // every 10 s
     {

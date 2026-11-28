@@ -510,6 +510,7 @@ STDMETHODIMP CEngineApo::LockForProcess(UINT32 u32NumInputConnections, APO_CONNE
             m_timingAgreedLogged = false;
             m_timingCapped = false;
             m_timingLast = {};
+            m_echoSeenMs = telemetry::Values::kNoEcho;
             // Per-device meters for the tray app (non-RT). Claim again if another device took our slot meanwhile.
             m_telemetryKey = telemetry::KeyOf(m_endpointKey);
             if (!telemetry::Owns(m_telemetry, m_telemetryKey))
@@ -735,6 +736,7 @@ void CEngineApo::OnTimingTick() noexcept
     {
         ++m_timingValid;
         m_timingLast = ev.result;
+        m_echoSeenMs.store(ev.result.offsetMs, std::memory_order_relaxed);
         // Raw echo position for the per-10 s diagnostics timeline (the delay that was in effect when measured).
         const size_t step = static_cast<size_t>((GetTickCount64() - m_lockTick) / 10000);
         const float raw = ev.result.offsetMs - static_cast<float>(m_proc.MicDelaySamples()) / 48.0f;
@@ -752,8 +754,8 @@ void CEngineApo::OnTimingTick() noexcept
     if (ev.decision.change)
     {
         ++m_timingChanges;
-        apolog::Write(L"[%s #%ld] echo timing: echo %+.2f ms vs reference (quality %.0f) -> reference moved %.1f ms earlier "
-                      L"(total %.1f), mic delayed %.1f ms%s", SlotName(), m_instanceId, ev.decision.rawOffsetMs, ev.result.quality,
+        apolog::Write(L"[%s #%ld] echo timing: echo %+.2f ms vs reference (quality %.0f) -> reference moved %+.1f ms "
+                      L"(total %.1f earlier), mic delayed %.1f ms%s", SlotName(), m_instanceId, ev.decision.rawOffsetMs, ev.result.quality,
                       ev.decision.refShiftSamples / 48.0, ev.refShiftSamples / 48.0, ev.decision.delaySamples / 48.0,
                       ev.decision.capped ? L" (CAPPED: beyond the 25 ms mic delay and the reference slack)" : L"");
         if (!ev.decision.capped)
@@ -859,6 +861,7 @@ STDMETHODIMP_(void) CEngineApo::APOProcess(UINT32 u32NumInputConnections, APO_CO
                 d.refBacklogMs = mt.refBacklog / 48.0f;
                 d.refTargetMs = static_cast<float>(mt.refTarget) / 48.0f;
                 d.timingCapped = m_timingCapped.load(std::memory_order_relaxed) ? 1u : 0u;
+                d.echoAfterRefMs = m_echoSeenMs.load(std::memory_order_relaxed);
                 telemetry::Publish(m_telemetry, m_telemetryKey, d);
             }
         }

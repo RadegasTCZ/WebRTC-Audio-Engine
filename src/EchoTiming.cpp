@@ -204,7 +204,7 @@ void EchoTimingController::Reset(int currentDelaySamples) noexcept
     m_lastRaw = 0.0f;
 }
 
-EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingResult& r, int refSlackSamples) noexcept
+EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingResult& r, int refSlackSamples, int refShiftSamples) noexcept
 {
     Decision d;
     d.delaySamples = m_delay;
@@ -234,21 +234,26 @@ EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingRe
     m_lastRaw = agreed;
     d.rawOffsetMs = agreed;
     d.agreedNow = true;
-    float neededMs = std::max(0.0f, kMarginMs - agreed);
-    // Raw is measured after the reference path, so a reference shift simply shows as a higher raw next time.
-    // Shift whole ms only, and only when it is worth a change (same hysteresis as the delay).
+    // Raw is measured after the reference path, so it already contains the shift applied so far. Total = what
+    // it takes to reach the margin with the reference at its unshifted place.
+    const float shiftNowMs = static_cast<float>(std::max(0, refShiftSamples)) / 48.0f;
     const float slackMs = static_cast<float>(std::max(0, refSlackSamples)) / 48.0f;
-    float shiftMs = std::floor(std::min(neededMs, slackMs));
-    if (shiftMs < kChangeMs)
-        shiftMs = 0.0f;
-    neededMs -= shiftMs;
+    const float totalMs = std::max(0.0f, kMarginMs - agreed + shiftNowMs);
+    // Mic delay first; the reference covers only what is beyond the mic delay's reach (whole ms, as far as the
+    // backlog allows), and gives back what is no longer needed once that is worth a change.
+    float shiftWantMs = totalMs > kMaxDelayMs ? std::ceil(totalMs - kMaxDelayMs) : 0.0f;
+    shiftWantMs = std::min(shiftWantMs, std::max(shiftNowMs, std::floor(shiftNowMs + slackMs)));
+    float deltaMs = shiftWantMs - shiftNowMs;
+    if ((deltaMs < 0.0f && deltaMs > -kChangeMs) || (deltaMs > 0.0f && deltaMs < 1.0f))
+        deltaMs = 0.0f;
+    const int shift = static_cast<int>(std::lround(deltaMs * 48.0f));
+    float neededMs = std::max(0.0f, totalMs - shiftNowMs - static_cast<float>(shift) / 48.0f);
     if (neededMs > kMaxDelayMs)
     {
+        d.capped = neededMs > kMaxDelayMs + 0.5f;
         neededMs = kMaxDelayMs;
-        d.capped = true;
     }
     const int needed = static_cast<int>(std::lround(neededMs * 48.0f));
-    const int shift = static_cast<int>(shiftMs) * 48;
     if (shift == 0 && std::abs(needed - m_delay) < static_cast<int>(kChangeMs * 48.0f))
         return d;
     d.refShiftSamples = shift;

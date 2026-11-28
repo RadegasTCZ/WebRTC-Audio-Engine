@@ -250,6 +250,17 @@ bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTick
             m_shiftApplied += moved;
             if (moved > 0) m_shifts.fetch_add(1, std::memory_order_relaxed);
         }
+        else if (want < 0 && m_shiftApplied > 0)
+        {
+            // Give shift back: the target rises and the queue fills up to it (a few silent reference blocks,
+            // then AEC3 re-aligns once). The controller raises the mic delay by the same amount.
+            const int back = std::min(-want, m_shiftApplied);
+            m_target += back;
+            m_settledTarget += back;
+            m_shiftApplied -= back;
+            m_refilling = true;
+            m_shifts.fetch_add(1, std::memory_order_relaxed);
+        }
         else if (backlog > m_target + kResyncSamples)
         {
             // A burst or a capture stall: drop straight back to the target instead of slewing for minutes.
