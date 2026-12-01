@@ -15,6 +15,4 @@ namespace traylog
     // HKCU\Software\WebrtcAudioEngine TrayTestLog = 1: also log every tray icon state change (for automated
     // live tests; off by default). Read once at the first call.
     bool TestLog() noexcept;
-    // Full path of the folder ("" if not prepared yet or unusable), for the about/diagnostic text.
-    const wchar_t* Folder() noexcept;
 }

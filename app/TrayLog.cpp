@@ -9,6 +9,7 @@ namespace
 {
     constexpr wchar_t kFolderName[] = L"WebrtcAudioEngine-Tray";
     constexpr LONGLONG kRollBytes = 256 * 1024;
+    constexpr LONGLONG kMaxBytes = 4 * kRollBytes;   // when the roll is blocked, append up to this, then drop
 
     SRWLOCK g_lock = SRWLOCK_INIT;  // guards everything below
     int g_state = -1;               // -1 = not prepared yet, 0 = no file log in this process, 1 = ok
@@ -110,9 +111,11 @@ namespace traylog
             if (h != INVALID_HANDLE_VALUE && size >= kRollBytes)
             {
                 // Roll: the current file becomes tray.old.log (replacing the previous one), then start a new one.
+                // Another program holding either file open can block the rename: then keep appending (up to
+                // kMaxBytes) rather than lose every line until it lets go (review 2026-12-01).
                 CloseHandle(h);
                 h = INVALID_HANDLE_VALUE;
-                if (MoveFileExW(g_file, g_old, MOVEFILE_REPLACE_EXISTING))
+                if (MoveFileExW(g_file, g_old, MOVEFILE_REPLACE_EXISTING) || size < kMaxBytes)
                     h = OpenLog(size);
             }
             if (h != INVALID_HANDLE_VALUE)
@@ -139,13 +142,5 @@ namespace traylog
         const bool on = g_testLog == 1;
         ReleaseSRWLockExclusive(&g_lock);
         return on;
-    }
-
-    const wchar_t* Folder() noexcept
-    {
-        AcquireSRWLockShared(&g_lock);
-        const wchar_t* dir = g_state == 1 ? g_dir : L"";
-        ReleaseSRWLockShared(&g_lock);
-        return dir;
     }
 }
