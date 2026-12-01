@@ -5,7 +5,8 @@ Author and maintainer: Radek Boruta ([RadegasTCZ](https://github.com/RadegasTCZ)
 A Windows 11 microphone **effect pack** (a Voice Clarity-style effect), built on upstream WebRTC audio processing.
 Once installed, choose **WebRTC Audio Engine** under Settings > System > Sound > (microphone) > Audio enhancements.
 
-Processing chain (48 kHz internally, other rates are resampled; the effect always adds exactly 50 ms of latency):
+Processing chain (48 kHz internally, other rates are resampled; the effect adds a fixed 50 ms of latency, a few ms
+more on a microphone that is resampled):
 cleanup filters (rumble high-pass 60/80/120 Hz, hiss low-pass 10/9/8 kHz, gentle/normal/strong) -> **AEC3** echo cancellation (with the speakers'
 loopback as reference, automatic echo timing and clock-rate tracking) -> **noise suppression** (6/12/18/21 dB)
 -> **AGC2** automatic gain -> -1 dBFS limiter. The mic volume slider is applied in software where the OEM chain
@@ -42,18 +43,27 @@ own chip) still applies. Nothing in an effect can change that; it is the app's c
   Effects in Windows 8.1", 2014), and Teams appears to behave the same way.
 - **Browsers** (Chrome, Edge and other Chromium-based ones, including web versions of call apps) may also open
   the microphone raw when they run their own echo cancellation, depending on the browser and the microphone.
-- **Discord** bypasses Windows' input processing by default; switch that option off in its voice settings.
+- **Discord** has an option in its voice settings to bypass Windows' input processing; it must be off for the
+  effect to reach Discord.
 - Most other apps (recorders, games' voice chat, apps that just use the default microphone) go through the effect.
 
-The tray icon shows it. A **blue dot** means a microphone is being recorded through the effect. A **blinking red
-dot** means an app is recording a microphone that has WebRTC Audio Engine selected, but the effect is not
-processing it: the app uses raw mode (or exclusive mode), or the effect is not running. It blinks for a minute or
-until you open the flyout, then stays red while the recording lasts (steady from the start when Windows'
-"Animation effects" is off). The flyout then opens on that microphone with its row dots blinking red; pointing at a
-row says "Recorded without the effect". A steady red dot without the flyout warning is an echo-timing problem, shown on the echo cancellation row.
+The tray icon shows it. Windows 11 first puts new tray icons behind the **^** arrow; to keep this one in sight,
+turn on **WebRTC Audio Engine** under Settings > Personalization > Taskbar > Other system tray icons.
 
-If every app shows the red warning, the effect itself is not running: collect the logs (`scripts\Collect-Log.ps1`,
-see [Install for development](#install-for-development-admin-powershell) for where they are) and report it.
+- A **blue dot** means a microphone is being recorded through the effect.
+- A **blinking red dot** means an app is recording a microphone that has WebRTC Audio Engine selected, but the
+  effect is not processing it: the app uses raw mode (or exclusive mode), or the effect is not running. It blinks
+  for a minute or until you open the flyout, then stays red while the recording lasts (steady from the start when
+  Windows' "Animation effects" is off). The flyout then opens on that microphone with its row dots red (blinking
+  too, unless animations are off); pointing at a row says "Recorded without the effect".
+- A **steady red dot** without that warning means the echo cancellation cannot line up the echo: it reaches the
+  microphone before the effect gets its copy of the speaker sound, so some echo may get through. The
+  flyout's echo cancellation row shows the value. It usually comes from a speaker device that delivers its sound in
+  large chunks (some Bluetooth, HDMI or USB devices). If it stays, collect the logs and report it.
+
+If every app shows the red warning, the effect itself is not running: collect the logs and report it. The script
+`scripts\Collect-Log.ps1` from this repository gathers them (the installer does not include it); see
+[Install for development](#install-for-development-admin-powershell) for where the logs are.
 
 Limits: Windows does not say which app records a microphone, or in which mode. If one app records a microphone in
 raw mode while another records the same microphone through the effect, the tray shows it as processed (blue). With

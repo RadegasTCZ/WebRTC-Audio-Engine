@@ -52,10 +52,17 @@ namespace micstatus
         // No reference, or nothing playing (NaN fails the comparison too): the timing says nothing.
         if (!v.aecRunning || !(v.referenceDbfs >= kPlayingDbfs)) return EchoCause::None;
         if (v.timingCapped) return EchoCause::TooEarly;
-        // The engine's own measurement of where the echo lands settles what the backlog and the target only hint at:
-        // in place, the echo lines up however long the queue is (2026-12-01: a webcam whose delay creeps; the engine
-        // followed it and kept the echo at +57 ms while the queue grew from 40 to 64 ms, and the backlog rule raised a
-        // false alert). Not measured yet this stream (kNoEcho), or below the floor: the hints decide as before.
+        // The engine's own measurement of where the echo lands settles what the backlog and the target only hint at
+        // (2026-12-01):
+        //  - in place (at least the floor after the reference): the echo lines up however long the queue is (a webcam
+        //    whose delay creeps: the engine kept the echo at +57 ms while the queue grew from 40 to 64 ms, and the
+        //    backlog rule raised a false alert);
+        //  - not measured this stream (headphones: no echo picked up, or not yet): nothing to line up, no alert (release
+        //    review: the same webcam on headphones still went red for about 6 of every 32 minutes);
+        //  - measured below the floor (or an implausible value): the hints decide, as before.
+        // An echo earlier than the measurement's window (EchoTimingEstimator::kActMinMs) is not seen this way; the
+        // engine's capped flag covers what its timing can reach.
+        if (!std::isfinite(v.echoAfterRefMs) || v.echoAfterRefMs <= -kEchoSaneMs) return EchoCause::None;
         if (v.echoAfterRefMs >= kEchoInPlaceMs && v.echoAfterRefMs < kEchoSaneMs) return EchoCause::None;
         const float target = Sane(v.refTargetMs, 0.0f, 999.0f);
         // A negative backlog means "not available" (the engine publishes it while the reference is not

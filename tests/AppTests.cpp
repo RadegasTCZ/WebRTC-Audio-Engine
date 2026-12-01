@@ -277,13 +277,16 @@ static void TestGuardInvariants()
 
 // ================================================================================================ status
 
-static telemetry::Values Quiet()   // sound playing, timing fine
+// Sound playing, backlog and target fine. The echo is measured below the engine's floor, so the backlog / target rules
+// decide (with no measurement, or the echo in place, they are not asked at all).
+static telemetry::Values Quiet()
 {
     telemetry::Values v{};
     v.aecRunning = 1;
     v.referenceDbfs = -30;
     v.refTargetMs = 40;
     v.refBacklogMs = 41;
+    v.echoAfterRefMs = 3;
     return v;
 }
 static telemetry::Values Alerting(float backlog = 75) { telemetry::Values v = Quiet(); v.refBacklogMs = backlog; return v; }
@@ -357,11 +360,16 @@ static void TestEchoAlert()
     v = Alerting(64); v.echoAfterRefMs = 8;    EXPECT(!EchoAlert(v), "8 ms (the engine's floor) is in place");
     v.echoAfterRefMs = 7.9f;                   EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "below the floor: the backlog rule decides");
     v.echoAfterRefMs = -6;                     EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "echo before the reference: the backlog rule decides");
-    v.echoAfterRefMs = telemetry::Values::kNoEcho; EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "not measured yet: the backlog rule decides");
-    v.echoAfterRefMs = std::nanf("");          EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "NaN measurement");
     v.echoAfterRefMs = 600;                    EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "an implausible measurement is not taken");
-    v.echoAfterRefMs = INFINITY;               EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "an infinite measurement is not taken");
+    // Not measured (headphones: no echo picked up, or not yet this stream): nothing to line up (release review 2026-12-01).
+    v.echoAfterRefMs = telemetry::Values::kNoEcho; EXPECT(!EchoAlert(v), "not measured: a long queue alone does not alert");
+    v = Quiet(); v.echoAfterRefMs = telemetry::Values::kNoEcho; v.refTargetMs = 90; EXPECT(!EchoAlert(v), "not measured: a high target alone does not alert");
+    v = Alerting(64); v.echoAfterRefMs = std::nanf("");  EXPECT(!EchoAlert(v), "NaN measurement counts as none");
+    v.echoAfterRefMs = INFINITY;               EXPECT(!EchoAlert(v), "an infinite measurement counts as none");
+    v.echoAfterRefMs = -INFINITY;              EXPECT(!EchoAlert(v), "a minus infinite measurement counts as none");
+    v.echoAfterRefMs = -499;                   EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "-499 is a measurement (below the floor)");
     v = Quiet(); v.timingCapped = 1; v.echoAfterRefMs = 20; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped alerts whatever the measurement");
+    v.echoAfterRefMs = telemetry::Values::kNoEcho; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped alerts with no measurement too");
     v = Quiet(); v.echoAfterRefMs = 57; v.referenceDbfs = -80; v.refBacklogMs = 64; EXPECT(!EchoAlert(v), "nothing playing: still no alert");
 }
 

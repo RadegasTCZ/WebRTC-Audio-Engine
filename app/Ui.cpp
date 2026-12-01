@@ -293,7 +293,10 @@ namespace ui
                 FillRect(dc, &sep, b);
                 DeleteObject(b);
             }
-            Text(dc, labels[static_cast<size_t>(i)], seg, !enabled ? t.disabled : on ? t.onAccent : t.text,
+            // A read-only row still shows its choice: the selected label in the normal text colour (the grey fill
+            // already says "not editable"); in t.disabled it was the fill's own grey in the light theme (release
+            // review 2026-12-01).
+            Text(dc, labels[static_cast<size_t>(i)], seg, !enabled ? (on ? t.text : t.disabled) : on ? t.onAccent : t.text,
                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SelectObject(dc, old);

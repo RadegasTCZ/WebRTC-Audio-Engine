@@ -613,7 +613,9 @@ namespace
             const ui::Mark mark = l.badge == micstatus::Badge::InUse ? ui::Mark::Blue
                                   : l.badge == micstatus::Badge::Bypassed || l.badge == micstatus::Badge::EchoTiming ? ui::Mark::Red
                                                                                                                        : ui::Mark::None;
-            items.push_back({m.name, l.text, mark});
+            // The flyout's list is narrow: "recorded without the effect" left the name about 13 characters (release
+            // review 2026-12-01). The settings window's wider list keeps the long text.
+            items.push_back({m.name, l.badge == micstatus::Badge::Bypassed ? std::wstring(L"bypassed") : l.text, mark});
         }
         RECT r = MicRect();
         MapWindowPoints(g_flyout, nullptr, reinterpret_cast<POINT*>(&r), 2);

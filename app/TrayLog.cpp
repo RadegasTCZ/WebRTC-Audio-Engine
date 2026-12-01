@@ -119,10 +119,18 @@ namespace traylog
             HANDLE h = OpenLog(size);
             if (h == INVALID_HANDLE_VALUE)
             {
-                g_state = 0;
-                g_failedAt = GetTickCount64();
+                // The folder removed meanwhile: prepare it again and try once more. A file that another program
+                // holds open (a copy in progress) loses only this line; only a folder that cannot be prepared waits
+                // kRetryMs (release review 2026-12-01: one refused open silenced the log for 30 s).
+                if (Prepare())
+                    h = OpenLog(size);
+                else
+                {
+                    g_state = 0;
+                    g_failedAt = GetTickCount64();
+                }
             }
-            else if (size >= kRollBytes)
+            if (h != INVALID_HANDLE_VALUE && size >= kRollBytes)
             {
                 // Roll: the current file becomes tray.old.log (replacing the previous one), then start a new one.
                 // Another program holding either file open can block the rename: then keep appending (up to
