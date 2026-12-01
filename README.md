@@ -11,9 +11,10 @@ loopback as reference, automatic echo timing and clock-rate tracking) -> **noise
 -> **AGC2** automatic gain -> -1 dBFS limiter. The mic volume slider is applied in software where the OEM chain
 used to apply it.
 
-It covers DEFAULT, COMMUNICATIONS and SPEECH capture streams; RAW streams (e.g. browsers doing their own WebRTC)
-are untouched. Because the echo reference is everything the PC plays, it also removes game or music audio that
-leaks into a headset mic, which per-app echo cancellation (Discord, Teams) does not.
+It covers DEFAULT, COMMUNICATIONS and SPEECH capture streams. Because the echo reference is everything the PC
+plays, it also removes game or music audio that leaks into a headset mic, which an app's own echo cancellation
+(it only knows the app's own playback) does not. Apps that open the microphone in raw mode skip it completely,
+see [Which apps it reaches](#which-apps-it-reaches).
 
 **Status:** works on the developer's machines and a few test PCs (Realtek HD Audio, SoundWire, USB mics).
 Official releases, published on this repository's Releases page, are signed with a Certum open-source
@@ -28,6 +29,24 @@ any driver package signed with this certificate without asking. Uninstalling rem
 installer was the one that added it). To check: `certlm.msc` > Trusted Publishers > Certificates.
 
 The effect-pack mechanism uses an undocumented Windows schema, so a Windows update could break it.
+
+## Which apps it reaches
+Windows runs microphone effects only for apps that let it. An app that opens the microphone in **raw mode** gets
+the unprocessed signal: no effect pack runs for it, not this one, not Windows' own Voice Clarity, not the PC
+maker's default effects. Only processing inside the microphone itself (for example a USB or wireless headset's
+own chip) still applies. Nothing in an effect can change that; it is the app's choice.
+
+- **Microsoft Teams: do not count on it.** Microsoft's calling apps do their own echo and noise processing and
+  open the microphone in raw mode, unless the device is on Microsoft's own list of certified devices. Microsoft
+  documented this for Skype and Lync (white paper "Lync and Skype Audio Offloading of Digital Signal Processing
+  Effects in Windows 8.1", 2014), and Teams appears to behave the same way.
+- **Browsers** (Chrome, Edge and other Chromium-based ones, including web versions of call apps) may also open
+  the microphone raw when they run their own echo cancellation, depending on the browser and the microphone.
+- **Discord** bypasses Windows' input processing by default; switch that option off in its voice settings.
+- Most other apps (recorders, games' voice chat, apps that just use the default microphone) go through the effect.
+
+To check an app, start a call or recording in it and open the tray flyout: hollow rings next to the switches mean
+the effect is not processing that microphone right now, so the app is bypassing it (or uses another microphone).
 
 WebRTC Audio Engine is an independent project. It is not affiliated with or endorsed by Microsoft, Google, the WebRTC
 project or any other upstream author.
