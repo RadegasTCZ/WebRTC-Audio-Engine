@@ -402,6 +402,15 @@ static void TestStateTable()
         One(m, In(L"{A}", 1, std::nullopt), 8500);
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 10000) == State::Idle, "a 1.5 s gap is no break...");
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 10500) == State::Bypassed, "...so 2 s after its start it shows");
+        // A watcher slow on every pass (1.6 s apart): seen 3 passes in a row, gaps stop restarting the on-delay.
+        Model s;
+        One(s, In(L"{A}", 1, std::nullopt), 0);
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 1600) == State::Idle, "slow passes: 2nd pass restarts the on-delay");
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 3200) == State::Idle, "slow passes: 1.6 s since the restart");
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 4800) == State::Bypassed, "slow passes: a bypass still shows (4th pass)");
+        One(s, In(L"{A}", 0, std::nullopt), 6400);
+        One(s, In(L"{A}", 1, std::nullopt), 8000);
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 9600) == State::Idle, "after an end, the count starts over");
     }
     {   // A normal start: telemetry 0.1-0.3 s after the session, any pass rate: never Bypassed.
         int bad = 0;

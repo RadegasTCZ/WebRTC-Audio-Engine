@@ -152,7 +152,7 @@ namespace
         std::vector<HRESULT> logged;   // error codes logged since the last good pass (each only once)
         int lastUnreadable = 0;
         ULONGLONG setAt = 0;
-        bool suspectBefore = false;
+        std::vector<std::wstring> suspectBefore;   // microphones in use without telemetry on the previous pass
         DWORD wait = 0;
         while (!g_stop.load())
         {
@@ -182,8 +182,10 @@ namespace
                     if (names != lastNames)
                         traylog::Write(L"Watching microphones with the effect: %s", names.c_str());
                     lastNames = names;
-                    if (unreadable != lastUnreadable)
+                    if (unreadable != lastUnreadable && unreadable > 0)
                         traylog::Write(L"Watcher: %d microphone(s) could not be read (left out until the next check)", unreadable);
+                    else if (unreadable != lastUnreadable)
+                        traylog::Write(L"Watcher: every microphone can be read again");
                     lastUnreadable = unreadable;
                 }
             }
@@ -212,13 +214,16 @@ namespace
             }
             sample.slotCount = telemetry::ReadAll(sample.slots, 1500);
             // A microphone in use without telemetry is about to be called a bypass: list the microphones and
-            // connect to their sessions afresh first (once per suspicion; the on-delay is 2 s, passes 250 ms).
-            bool suspect = false;
+            // connect to their sessions afresh first (once per suspicion of each microphone, also while another
+            // one stays red; the on-delay is 2 s, passes 250 ms).
+            std::vector<std::wstring> suspect;
             for (const sessionwatch::Mic& m : sample.mics)
-                suspect |= m.activeSessions > 0 && !HasTelemetry(sample, m.guid);
-            if (suspect && !suspectBefore)
-                g_refresh = true;
-            suspectBefore = suspect;
+                if (m.activeSessions > 0 && !HasTelemetry(sample, m.guid))
+                    suspect.push_back(m.guid);
+            for (const std::wstring& guid : suspect)
+                if (std::find(suspectBefore.begin(), suspectBefore.end(), guid) == suspectBefore.end())
+                    g_refresh = true;
+            suspectBefore = std::move(suspect);
             const sessionwatch::PassFn onPass = g_onPass.load();
             wait = onPass ? onPass(sample) : 1000;
             wait = std::clamp<DWORD>(wait, 100, failed ? 1000 : 60000);

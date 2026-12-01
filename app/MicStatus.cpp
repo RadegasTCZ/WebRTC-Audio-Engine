@@ -66,7 +66,8 @@ namespace micstatus
         m_view.clear();
         // "2 s without a break" needs passes in between: after a gap (the watcher stalled) a pending bypass starts
         // its on-delay again, so two passes around a stall cannot make one out of two normal starts (review
-        // 2026-12-01). A bypass already shown stays.
+        // 2026-12-01). A bypass already shown stays. Once seen kSeenPasses passes in a row, gaps no longer
+        // restart it: a watcher that is slow on every pass still shows a bypass (final review 2026-12-01).
         const bool gap = m_lastUpdateMs.has_value() && Elapsed(*m_lastUpdateMs, nowMs) > kMaxPassGapMs;
         m_lastUpdateMs = nowMs;
         for (const MicInput& in : mics)
@@ -96,15 +97,24 @@ namespace micstatus
             // Bypassed: in use, not processed, not unknown, for 2 s without a break; ends at once.
             const bool bypassCond = watched && inUse && !processed && !unknown;
             if (!bypassCond)
+            {
                 t.bypassCond = false;
+                t.bypassPasses = 0;
+            }
             else if (!t.bypassCond)
             {
                 t.bypassCond = true;
                 t.bypassSince = nowMs;
+                t.bypassPasses = 1;
                 t.processedBefore = t.prevProcessed;
             }
-            else if (gap && t.state != State::Bypassed)
-                t.bypassSince = nowMs;
+            else
+            {
+                if (t.bypassPasses < kSeenPasses)
+                    ++t.bypassPasses;
+                if (gap && t.bypassPasses < kSeenPasses && t.state != State::Bypassed)
+                    t.bypassSince = nowMs;
+            }
             const bool bypassed = bypassCond && Elapsed(t.bypassSince, nowMs) >= kBypassOnMs;
 
             // Echo timing: on at once, off 2 s after the last pass that raised it (like today's flyout row).

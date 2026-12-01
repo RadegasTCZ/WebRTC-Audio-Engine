@@ -18,7 +18,6 @@
 //   connects to the sessions afresh, so a connection left from before an audio service restart cannot
 //   report sessions that no longer exist.
 // It never reads which app a session belongs to: no process id, name, icon or session identifier.
-// Research and timings: docs\round3\research-bypass-detection.md (outside the repo).
 namespace sessionwatch
 {
     struct Mic

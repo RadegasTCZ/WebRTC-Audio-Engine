@@ -19,7 +19,8 @@ namespace micstatus
     enum class State { Idle, Working, EchoTiming, Bypassed };
 
     inline constexpr uint64_t kBypassOnMs = 2000;   // Bypassed: on after 2 s continuous, off at once
-    inline constexpr uint64_t kMaxPassGapMs = 1500; // passes further apart than this break "continuous"
+    inline constexpr uint64_t kMaxPassGapMs = 1500; // passes further apart than this break "continuous"...
+    inline constexpr int kSeenPasses = 3;           // ...until the condition was seen this many passes in a row
     inline constexpr uint64_t kEchoOffMs = 2000;    // Echo timing: on at once, off 2 s after the condition ends
     inline constexpr uint64_t kBlinkMs = 60000;     // a bypass blinks for its first 60 s, or until the flyout opens
     inline constexpr size_t kTipChars = 127;        // NOTIFYICONDATA szTip holds 128 including the NUL
@@ -94,6 +95,7 @@ namespace micstatus
             uint64_t since = 0;
             bool bypassCond = false, processedBefore = false, prevProcessed = false;
             uint64_t bypassSince = 0;
+            int bypassPasses = 0;   // passes in a row with the bypass condition (counts up to kSeenPasses)
             bool echo = false;
             uint64_t echoLast = 0;
             EchoCause echoCause = EchoCause::None;
