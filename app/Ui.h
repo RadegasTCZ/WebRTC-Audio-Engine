@@ -15,11 +15,23 @@ namespace ui
     struct Theme
     {
         bool dark;
-        COLORREF bg, card, control, controlHover, line, text, subtle, disabled, accent, onAccent, track;
+        // accent: switch fill / selected segment / list pill (a readable shade of the Windows accent);
+        // onAccent: knob and text on it; link: link text.
+        COLORREF bg, card, control, controlHover, line, text, subtle, disabled, accent, onAccent, link, track;
         COLORREF dotLit, dotHold, dotOff, dotAlert;
     };
-    bool IsDark();
-    Theme CurrentTheme();
+    // Which light/dark setting a surface follows (2026-12-01): Windows = the taskbar and Windows' own tray
+    // flyouts (SystemUsesLightTheme), App = app windows (AppsUseLightTheme). The tray flyout used the app mode.
+    enum class Mode { Windows, App };
+    // Colours from the snapshot of the last RefreshTheme (read once on first use): cheap, call per paint.
+    Theme CurrentTheme(Mode mode);
+    // Re-reads the modes, the accent and the animation setting; true if anything changed. UI thread; not
+    // inside a settings broadcast (TrayFlyout coalesces those with a timer and calls this afterwards).
+    bool RefreshTheme();
+    // Settings > Accessibility > Visual effects > Animation effects (off: nothing blinks).
+    bool AnimationsEnabled();
+    // One line for the tray log: modes, accent, the switch colours chosen, animations.
+    std::wstring ThemeSummary();
 
     // Points to pixels at `dpi` (96 = 100 %).
     inline int Px(int dip, UINT dpi) { return MulDiv(dip, static_cast<int>(dpi), 96); }
@@ -57,8 +69,10 @@ namespace ui
         std::wstring detail;   // small text on the right (e.g. "in use")
         bool marked = false;   // draws a small dot before the detail
     };
-    // onPick(index) runs when an item is chosen; nothing happens on cancel. One list at a time.
-    void ShowList(HWND owner, const RECT& anchor, const std::vector<ListItem>& items, int selected, std::function<void(int)> onPick);
+    // onPick(index) runs when an item is chosen; nothing happens on cancel. One list at a time. `mode`: the
+    // owner's (a list opened from the tray flyout follows the Windows mode).
+    void ShowList(HWND owner, const RECT& anchor, const std::vector<ListItem>& items, int selected, std::function<void(int)> onPick,
+                  Mode mode);
     bool ListOpen();
     void CloseList();
     // While a list is open the owner forwards WM_KEYDOWN here (Up/Down/Home/End/Enter/Space/Escape).

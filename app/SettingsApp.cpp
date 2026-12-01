@@ -95,7 +95,7 @@ namespace
                     const std::wstring form = PropString(ps, kFormFactor);
                     if (!desc.empty() && !form.empty())
                         e.kind = desc + L"|" + form;
-                    e.ourPack = _wcsicmp(PropString(ps, kSelectedPack).c_str(), kOurPack) == 0;
+                    e.ourPack = app::UsesOurPack(ps);
                     list.push_back(std::move(e));
                 }
                 if (ps) ps->Release();
@@ -256,6 +256,16 @@ namespace
                 MoveDeviceSettings(devices, s.guid, target->guid, target->name);
         }
     }
+}
+
+bool app::UsesOurPack(IPropertyStore* ps)
+{
+    return ps && _wcsicmp(PropString(ps, kSelectedPack).c_str(), kOurPack) == 0;
+}
+
+std::wstring app::EndpointGuid(const wchar_t* endpointId)
+{
+    return GuidOf(endpointId);
 }
 
 std::vector<app::Mic> app::FindMics()
@@ -504,7 +514,7 @@ namespace
         RECT r = ControlRect(W_DEVICE);
         MapWindowPoints(g_wnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
         r.right = r.left + S(kW - 2 * kPad);
-        ui::ShowList(g_wnd, r, items, g_sel, [](int i) { SelectMic(i); });
+        ui::ShowList(g_wnd, r, items, g_sel, [](int i) { SelectMic(i); }, ui::Mode::App);
     }
 
     void Activate(int w, int segment = -1)
@@ -582,7 +592,7 @@ namespace
         HDC dc = CreateCompatibleDC(wdc);
         HBITMAP bmp = CreateCompatibleBitmap(wdc, client.right, client.bottom);
         auto oldBmp = SelectObject(dc, bmp);
-        const ui::Theme t = ui::CurrentTheme();
+        const ui::Theme t = ui::CurrentTheme(ui::Mode::App);
         const Settings& s = g_current;
         const bool edit = Editable();
         HBRUSH bg = CreateSolidBrush(t.bg);
@@ -683,7 +693,7 @@ namespace
         ui::Text(dc, L"Turn it on per microphone in Sound settings > Audio enhancements.",
                  Sr(kPad, kH - 98, kW - kPad, kH - 78), t.subtle);
         SelectObject(dc, body);
-        ui::Text(dc, L"Open sound settings", ControlRect(W_LINK), t.accent);
+        ui::Text(dc, L"Open sound settings", ControlRect(W_LINK), t.link);
         {
             RECT b = ControlRect(W_RESET);
             ui::FillRound(dc, b, S(6), !edit ? t.control : g_hot == W_RESET ? t.controlHover : t.control);
@@ -847,11 +857,13 @@ namespace
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) ui::CloseList();
+            else tray::RefreshThemeNow();   // never show old colours, even if a settings message was missed
             break;
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
-            ui::ApplyWindowTheme(hwnd, ui::CurrentTheme(), false);
-            Redraw();
+        case WM_SYSCOLORCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            tray::ThemePoke();   // read later, coalesced (TrayFlyout's theme timer redraws this window too)
             return 0;
         case WM_DPICHANGED:
         {
@@ -880,11 +892,20 @@ namespace
 
 void app::ShowMainWindow(const wchar_t* micGuid)
 {
+    tray::RefreshThemeNow();
     Refresh(micGuid ? micGuid : SelectedGuid() ? SelectedGuid() : L"");
     LoadUi();
     ShowWindow(g_wnd, SW_RESTORE);
     ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
+}
+
+void app::ThemeChanged()
+{
+    if (!g_wnd) return;
+    ui::CloseList();
+    ui::ApplyWindowTheme(g_wnd, ui::CurrentTheme(ui::Mode::App), false);
+    Redraw();
 }
 
 void app::ExitApp()
@@ -943,7 +964,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     rc = {0, 0, S(kW), S(kH)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, g_dpi);
     SetWindowPos(g_wnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    ui::ApplyWindowTheme(g_wnd, ui::CurrentTheme(), false);
+    ui::ApplyWindowTheme(g_wnd, ui::CurrentTheme(ui::Mode::App), false);
     ChangeWindowMessageFilterEx(g_wnd, g_showMsg, MSGFLT_ALLOW, nullptr);  // a non-elevated second launch may ask us to show
     Refresh(app::DefaultMicGuid());
     LoadUi();

@@ -25,6 +25,9 @@ namespace
     constexpr UINT WM_TRAY = WM_APP + 1;
     constexpr UINT kTrayId = 1;
     constexpr UINT_PTR kMeterTimer = 1, kTipTimer = 2, kAddIconTimer = 3;
+    // Theme changes (2026-12-01): the settings broadcasts only (re)start kThemeTimer; when it fires everything is
+    // read again, and once more 1.5 s later (kThemeRecheck) for late writers such as the wallpaper accent.
+    constexpr UINT_PTR kThemeTimer = 4, kThemeRecheck = 5;
     constexpr UINT kTipDelayMs = 400;
     enum MenuCmd : UINT { CMD_OPEN = 1, CMD_EXIT };
 
@@ -38,13 +41,7 @@ namespace
     // ---------------------------------------------------------------- tray icon (drawn at runtime)
 
     // The taskbar follows the Windows mode (SystemUsesLightTheme), which can differ from the app mode.
-    bool TaskbarIsDark()
-    {
-        DWORD v = 0, size = sizeof(v);
-        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
-                     RRF_RT_REG_DWORD, nullptr, &v, &size);
-        return v == 0;
-    }
+    bool TaskbarIsDark() { return ui::CurrentTheme(ui::Mode::Windows).dark; }
 
     HICON MakeIcon(int size)
     {
@@ -83,6 +80,21 @@ namespace
             if (g_icon) DestroyIcon(g_icon);
             g_icon = icon;
         }
+    }
+
+    // The theme (modes, accent, animations) or the DPI changed: redraw the icon, the flyout and the settings window.
+    void ThemeChanged()
+    {
+        UpdateIconImage();
+        NOTIFYICONDATAW nid = g_nid;
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = g_icon;
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        ui::CloseList();   // it would keep the old colours
+        ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme(ui::Mode::Windows));
+        InvalidateRect(g_flyout, nullptr, FALSE);
+        app::ThemeChanged();
+        traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
     }
 
     // Adds the tray icon. At sign-in Explorer may be too busy and NIM_ADD times out without a later
@@ -256,9 +268,12 @@ namespace
                 // Red: what is wrong, in one short line.
                 if (g_live.timingCapped)
                     _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 echo too early!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f));
-                else
+                else if (g_live.refBacklogMs >= 0.0f)
                     _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 ref %.0f ms!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f),
                                  Sane(g_live.refBacklogMs, 0.0f, 999.0f));
+                else   // raised by the target alone (> 60 ms) while the backlog is not available: no "ref 0 ms"
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 target %.0f ms!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f),
+                                 Sane(g_live.refTargetMs, 0.0f, 999.0f));
                 detail = buf;
                 return ui::Dot::Alert;
             }
@@ -349,7 +364,7 @@ namespace
         HDC dc = CreateCompatibleDC(wdc);
         HBITMAP bmp = CreateCompatibleBitmap(wdc, client.right, client.bottom);
         auto oldBmp = SelectObject(dc, bmp);
-        const ui::Theme t = ui::CurrentTheme();
+        const ui::Theme t = ui::CurrentTheme(ui::Mode::Windows);   // like Windows' own tray flyouts
         const UINT dpi = Dpi();
         const Settings& s = g_settings;
 
@@ -387,7 +402,7 @@ namespace
         // "More settings" link
         SelectObject(dc, body);
         RECT link = LinkRect();
-        ui::Text(dc, L"More settings\x2026", link, t.accent);
+        ui::Text(dc, L"More settings\x2026", link, t.link);
         if (g_cues && g_focus == F_LINK) ui::DrawFocus(dc, link, S(4), t, dpi);
         if (g_cues && g_focus == F_MIC && !ui::ListOpen()) ui::DrawFocus(dc, MicRect(), S(6), t, dpi);
 
@@ -466,7 +481,7 @@ namespace
         }
         RECT r = MicRect();
         MapWindowPoints(g_flyout, nullptr, reinterpret_cast<POINT*>(&r), 2);
-        ui::ShowList(g_flyout, r, items, MicIndex(g_micGuid), [](int i) { PickMic(i); });
+        ui::ShowList(g_flyout, r, items, MicIndex(g_micGuid), [](int i) { PickMic(i); }, ui::Mode::Windows);
     }
 
     void OpenSettings()
@@ -478,6 +493,7 @@ namespace
 
     void ShowFlyout()
     {
+        tray::RefreshThemeNow();   // never open with old colours, even if a settings message was missed
         RefreshMics(true);
         ReloadSettings();
         ReadLive();
@@ -624,6 +640,13 @@ namespace
                 AddTrayIcon();
                 return 0;
             }
+            if (wp == kThemeTimer || wp == kThemeRecheck)
+            {
+                KillTimer(hwnd, wp);
+                if (ui::RefreshTheme()) ThemeChanged();
+                if (wp == kThemeTimer) SetTimer(hwnd, kThemeRecheck, 1500, nullptr);
+                return 0;
+            }
             if (wp == kTipTimer)
             {
                 KillTimer(hwnd, kTipTimer);
@@ -691,16 +714,14 @@ namespace
             break;
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
+        case WM_SYSCOLORCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            // Read nothing here: these come as a burst, some values are written later by other components,
+            // and some COM calls fail inside a sent broadcast. Coalesce and read when the timer fires.
+            SetTimer(hwnd, kThemeTimer, 150, nullptr);
+            return 0;
         case WM_DPICHANGED:
-        {
-            UpdateIconImage();  // redraw the icon for the new theme / DPI
-            NOTIFYICONDATAW nid = g_nid;
-            nid.uFlags = NIF_ICON;
-            nid.hIcon = g_icon;
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
-            ui::ApplyWindowTheme(hwnd, ui::CurrentTheme());
-            InvalidateRect(hwnd, nullptr, FALSE);
+            ThemeChanged();   // redraw the icon and the flyout for the new DPI
             return 0;
         case WM_PAINT:
             Paint(hwnd);
@@ -731,7 +752,7 @@ namespace tray
                                    10, 10, nullptr, nullptr, inst, nullptr);
         if (!g_flyout)
             return false;
-        ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme());  // Windows 11 rounded corners + shadow, dark frame
+        ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme(ui::Mode::Windows));  // Windows 11 rounded corners + shadow, dark frame
         g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         // When the app runs elevated (e.g. started from an admin shell), Windows blocks messages from the
         // non-elevated taskbar (UIPI): allow the tray callback and Explorer's restart broadcast explicitly.
@@ -750,6 +771,7 @@ namespace tray
             CloseHandle(token);
         }
         traylog::Write(L"Tray started, version %hs%s", WAE_VERSION_STR, elevated ? L", elevated" : L"");
+        traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
         return true;
     }
 
@@ -764,6 +786,22 @@ namespace tray
         g_fonts = {};
         g_icon = nullptr;
         g_flyout = nullptr;
+    }
+
+    void ThemePoke()
+    {
+        if (g_flyout) SetTimer(g_flyout, kThemeTimer, 150, nullptr);
+    }
+
+    void RefreshThemeNow()
+    {
+        // Inside a sent message (e.g. a broadcast) some reads may fail: leave it to the timer then.
+        if (!g_flyout)
+            ui::RefreshTheme();   // before tray::Init: nothing to redraw yet
+        else if (InSendMessage())
+            ThemePoke();
+        else if (ui::RefreshTheme())
+            ThemeChanged();
     }
 
     void SettingsChanged()
