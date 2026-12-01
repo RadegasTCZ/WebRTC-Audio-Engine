@@ -64,11 +64,19 @@ namespace micstatus
         std::vector<Track> next;
         next.reserve(mics.size());
         m_view.clear();
-        // "2 s without a break" needs passes in between: after a gap (the watcher stalled) a pending bypass starts
-        // its on-delay again, so two passes around a stall cannot make one out of two normal starts (review
-        // 2026-12-01). A bypass already shown stays. Once seen kSeenPasses passes in a row, gaps no longer
-        // restart it: a watcher that is slow on every pass still shows a bypass (final review 2026-12-01).
-        const bool gap = m_lastUpdateMs.has_value() && Elapsed(*m_lastUpdateMs, nowMs) > kMaxPassGapMs;
+        // The 2 s of the bypass condition are counted from the passes themselves, each gap between two passes as at
+        // most kMaxPassGapMs: two passes around a stalled watcher cannot make one out of two normal starts, and a
+        // watcher that is slow on every pass still shows a bypass (reviews 2026-12-01). After a long gap (sleep
+        // and resume, a stalled watcher) no new bypass shows for kResumeHoldMs: a microphone can need seconds to
+        // deliver sound again, while its session stayed Active. A bypass already shown stays.
+        uint64_t step = 0;
+        if (m_lastUpdateMs.has_value())
+        {
+            const uint64_t gapMs = Elapsed(*m_lastUpdateMs, nowMs);
+            step = std::min(gapMs, kMaxPassGapMs);
+            if (gapMs >= kLongGapMs)
+                m_holdUntilMs = nowMs + kResumeHoldMs;
+        }
         m_lastUpdateMs = nowMs;
         for (const MicInput& in : mics)
         {
@@ -97,30 +105,22 @@ namespace micstatus
             // Bypassed: in use, not processed, not unknown, for 2 s without a break; ends at once.
             const bool bypassCond = watched && inUse && !processed && !unknown;
             if (!bypassCond)
-            {
                 t.bypassCond = false;
-                t.bypassPasses = 0;
-            }
             else if (!t.bypassCond)
             {
                 t.bypassCond = true;
-                t.bypassSince = nowMs;
-                t.bypassPasses = 1;
+                t.bypassMs = 0;
                 t.processedBefore = t.prevProcessed;
             }
             else
-            {
-                if (t.bypassPasses < kSeenPasses)
-                    ++t.bypassPasses;
-                if (gap && t.bypassPasses < kSeenPasses && t.state != State::Bypassed)
-                    t.bypassSince = nowMs;
-            }
-            const bool bypassed = bypassCond && Elapsed(t.bypassSince, nowMs) >= kBypassOnMs;
+                t.bypassMs += step;
+            const bool bypassed = bypassCond && (t.state == State::Bypassed || (t.bypassMs >= kBypassOnMs && nowMs >= m_holdUntilMs));
 
             // Echo timing: on at once, off 2 s after the last pass that raised it (like today's flyout row).
             // The values that raised it are kept for the red text. Only while the microphone is in use: it ends
             // at once when the recording stops or the microphone is no longer watched (owner, 2026-12-01; the
-            // meters stay readable ~1.5 s after a stop, which made the red last ~3.5 s after a call).
+            // meters stay readable ~1.5 s after a stop, which made the red last ~3.5 s after a call). While a
+            // bypass is pending it stays, so the icon goes from echo red to bypass red without a plain pass between.
             const EchoCause cause = processed && inUse ? EchoAlertCause(*in.telemetry) : EchoCause::None;
             if (cause != EchoCause::None)
             {
@@ -129,7 +129,7 @@ namespace micstatus
                 t.echoCause = cause;
                 t.echoValues = *in.telemetry;
             }
-            else if (!watched || !inUse || Elapsed(t.echoLast, nowMs) >= kEchoOffMs)
+            else if (!watched || !inUse || (Elapsed(t.echoLast, nowMs) >= kEchoOffMs && !bypassCond))
                 t.echo = false;
 
             const State s = bypassed ? State::Bypassed : t.echo ? State::EchoTiming : processed ? State::Working : State::Idle;

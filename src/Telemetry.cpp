@@ -180,7 +180,7 @@ namespace telemetry
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (slot.seq != s1)
                         continue;
-                    if (tick && now - tick <= maxAgeMs)
+                    if (tick && (tick >= now || now - tick <= maxAgeMs))   // published after `now` was read: fresh
                         out[n++] = d;
                     break;
                 }

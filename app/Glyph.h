@@ -83,6 +83,22 @@ namespace glyph
 
     inline constexpr uint32_t kTileColor = 0x2F6FED;  // app icon tile (blue); the bars are white
 
+    // Windows icons take straight alpha, not premultiplied: convert before CreateIconIndirect, or every soft
+    // edge is multiplied by its alpha twice (half-bright edges, a dimmer ring; full review 2026-12-01).
+    inline void ToStraightAlpha(uint32_t* px, size_t count)
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            const uint32_t p = px[i], a = p >> 24;
+            if (a == 255)
+                continue;
+            uint32_t o = a << 24;
+            for (int shift = 0; shift < 24 && a; shift += 8)
+                o |= std::min<uint32_t>(255, (((p >> shift) & 0xFF) * 255 + a / 2) / a) << shift;
+            px[i] = o;
+        }
+    }
+
     // The status dot over bars drawn with Render: clears a gap of about 1 px around it (so it does not merge into
     // the bars), then a ring in the bars' colour (`ring`, so the dot stays visible on an accent-coloured taskbar,
     // where blue and red alone fall to 1.2-2.6:1), then the dot.

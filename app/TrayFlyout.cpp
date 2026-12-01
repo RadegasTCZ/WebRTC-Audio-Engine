@@ -87,6 +87,7 @@ namespace
         glyph::Render(size, static_cast<uint32_t*>(bits), ink);
         if (image != IMG_PLAIN)   // the ring in the bars' colour keeps the dot visible on an accent taskbar
             glyph::StatusDot(size, static_cast<uint32_t*>(bits), Rgb(image == IMG_BLUE ? theme::kStatusBlue : theme::kStatusRed), ink);
+        glyph::ToStraightAlpha(static_cast<uint32_t*>(bits), static_cast<size_t>(size) * size);
         HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
         ICONINFO ii{TRUE, 0, 0, mask, color};
         HICON icon = CreateIconIndirect(&ii);

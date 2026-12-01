@@ -18,9 +18,10 @@ namespace micstatus
     // Ordered: a larger value is worse (the icon shows the worst; the hover text lists the worst first).
     enum class State { Idle, Working, EchoTiming, Bypassed };
 
-    inline constexpr uint64_t kBypassOnMs = 2000;   // Bypassed: on after 2 s continuous, off at once
-    inline constexpr uint64_t kMaxPassGapMs = 1500; // passes further apart than this break "continuous"...
-    inline constexpr int kSeenPasses = 3;           // ...until the condition was seen this many passes in a row
+    inline constexpr uint64_t kBypassOnMs = 2000;   // Bypassed: on after 2 s of the condition, off at once
+    inline constexpr uint64_t kMaxPassGapMs = 1500; // a longer gap between two passes counts as only this much of it
+    inline constexpr uint64_t kLongGapMs = 5000;    // a gap this long (sleep and resume, a stalled watcher)...
+    inline constexpr uint64_t kResumeHoldMs = 8000; // ...lets no new bypass show for this long after it
     inline constexpr uint64_t kEchoOffMs = 2000;    // Echo timing: on at once, off 2 s after the condition ends
     inline constexpr uint64_t kBlinkMs = 60000;     // a bypass blinks for its first 60 s, or until the flyout opens
     inline constexpr size_t kTipChars = 127;        // NOTIFYICONDATA szTip holds 128 including the NUL
@@ -94,8 +95,7 @@ namespace micstatus
             State state = State::Idle;
             uint64_t since = 0;
             bool bypassCond = false, processedBefore = false, prevProcessed = false;
-            uint64_t bypassSince = 0;
-            int bypassPasses = 0;   // passes in a row with the bypass condition (counts up to kSeenPasses)
+            uint64_t bypassMs = 0;   // how long the condition has held, each gap counted as at most kMaxPassGapMs
             bool echo = false;
             uint64_t echoLast = 0;
             EchoCause echoCause = EchoCause::None;
@@ -105,6 +105,7 @@ namespace micstatus
         std::vector<Track> m_tracks;
         std::vector<MicView> m_view;
         std::optional<uint64_t> m_lastUpdateMs;   // the previous pass (none yet)
+        uint64_t m_holdUntilMs = 0;               // no new bypass shows before this (set by a long gap)
     };
 
     // "recorded without the effect", "echo timing", "in use", or empty for Idle (hover text and pickers).

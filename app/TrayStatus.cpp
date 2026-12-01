@@ -3,6 +3,8 @@
 #include "TrayStatus.h"
 #include "SessionWatch.h"
 #include "TrayLog.h"
+#include <algorithm>
+#include <cmath>
 #include <mutex>
 
 namespace traystatus
@@ -100,6 +102,11 @@ namespace traystatus
             {
                 const auto &x = a.mics[i], &y = b.mics[i];
                 if (x.guid != y.guid || x.state != y.state || x.inUse != y.inUse || x.processed != y.processed || x.unknown != y.unknown)
+                    return false;
+                // The flyout's red echo text shows the cause and its value in whole ms (full review 2026-12-01).
+                auto shown = [](float v) { return std::isfinite(v) ? static_cast<int>(std::clamp(v, -1.0f, 999.0f) + 0.5f) : -1; };
+                if (x.echoCause != y.echoCause || shown(x.echoValues.refBacklogMs) != shown(y.echoValues.refBacklogMs) ||
+                    shown(x.echoValues.refTargetMs) != shown(y.echoValues.refTargetMs))
                     return false;
             }
             return true;

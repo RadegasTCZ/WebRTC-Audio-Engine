@@ -12,7 +12,9 @@ namespace
     constexpr LONGLONG kMaxBytes = 4 * kRollBytes;   // when the roll is blocked, append up to this, then drop
 
     SRWLOCK g_lock = SRWLOCK_INIT;  // guards everything below
-    int g_state = -1;               // -1 = not prepared yet, 0 = no file log in this process, 1 = ok
+    int g_state = -1;               // -1 = prepare at the next line, 0 = unusable (tried again after kRetryMs), 1 = ok
+    ULONGLONG g_failedAt = 0;       // when it became unusable
+    constexpr ULONGLONG kRetryMs = 30000;
     wchar_t g_dir[MAX_PATH] = L"";
     wchar_t g_file[MAX_PATH] = L"";
     wchar_t g_old[MAX_PATH] = L"";
@@ -102,13 +104,25 @@ namespace traylog
             return;
 
         AcquireSRWLockExclusive(&g_lock);
+        // TEMP not ready at the first line, or the folder removed by a temp cleaner while the tray runs: prepare it
+        // again, at most every kRetryMs (full review 2026-12-01).
+        if (g_state == 0 && GetTickCount64() - g_failedAt >= kRetryMs)
+            g_state = -1;
         if (g_state < 0)
+        {
             g_state = Prepare() ? 1 : 0;
+            g_failedAt = GetTickCount64();
+        }
         if (g_state == 1)
         {
             LONGLONG size = 0;
             HANDLE h = OpenLog(size);
-            if (h != INVALID_HANDLE_VALUE && size >= kRollBytes)
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                g_state = 0;
+                g_failedAt = GetTickCount64();
+            }
+            else if (size >= kRollBytes)
             {
                 // Roll: the current file becomes tray.old.log (replacing the previous one), then start a new one.
                 // Another program holding either file open can block the rename: then keep appending (up to

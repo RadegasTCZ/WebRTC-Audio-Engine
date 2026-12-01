@@ -4,6 +4,7 @@
 // status model (app/MicStatus). No window, no audio, no registry; time is passed in.
 #include "../app/MicStatus.h"
 #include "../app/Theme.h"
+#include "../app/Glyph.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -390,27 +391,60 @@ static void TestStateTable()
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 3999) == State::Idle, "1.999 s after the restart");
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4000) == State::Bypassed, "2 s after the restart");
     }
-    {   // A stalled watcher: two passes more than 1.5 s apart are not "2 s without a break" (review 2026-12-01).
+    {   // A stalled watcher: a gap between two passes counts as at most 1.5 s of the 2 s (reviews 2026-12-01).
         Model m;
         One(m, In(L"{A}", 1, std::nullopt), 0);   // a normal start seen before its telemetry...
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 2500) == State::Idle, "no bypass from two passes 2.5 s apart");
-        Hold(m, In(L"{A}", 1, std::nullopt), 2750, 4250);
-        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4499) == State::Idle, "the on-delay restarted at the late pass");
-        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4500) == State::Bypassed, "2 s of passes after the gap");
-        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 8000) == State::Bypassed, "a shown bypass survives a gap");
-        One(m, In(L"{A}", 0, std::nullopt), 8250);
-        One(m, In(L"{A}", 1, std::nullopt), 8500);
-        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 10000) == State::Idle, "a 1.5 s gap is no break...");
-        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 10500) == State::Bypassed, "...so 2 s after its start it shows");
-        // A watcher slow on every pass (1.6 s apart): seen 3 passes in a row, gaps stop restarting the on-delay.
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 2750) == State::Idle, "1.5 + 0.25 s counted");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 3000) == State::Bypassed, "1.5 + 0.5 s counted: 2 s of the condition");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 6000) == State::Bypassed, "a shown bypass survives a gap");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 20000) == State::Bypassed, "...also a long one");
+        Model g;
+        One(g, In(L"{A}", 1, std::nullopt), 0);
+        EXPECT(One(g, In(L"{A}", 1, std::nullopt), 1500) == State::Idle, "a 1.5 s gap is no break...");
+        EXPECT(One(g, In(L"{A}", 1, std::nullopt), 2000) == State::Bypassed, "...so 2 s after its start it shows");
+        // Two passes, a 4 s stall, one more pass: 0.25 + 1.5 s, not yet (final review finding 4).
+        Model c;
+        One(c, In(L"{A}", 1, std::nullopt), 0);
+        One(c, In(L"{A}", 1, std::nullopt), 250);
+        EXPECT(One(c, In(L"{A}", 1, std::nullopt), 4250) == State::Idle, "two passes and a stall are not 2 s");
+        EXPECT(One(c, In(L"{A}", 1, std::nullopt), 4500) == State::Bypassed, "the condition went on: 2 s counted");
+        // A watcher slow on every pass (1.6 s apart) still shows a bypass.
         Model s;
         One(s, In(L"{A}", 1, std::nullopt), 0);
-        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 1600) == State::Idle, "slow passes: 2nd pass restarts the on-delay");
-        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 3200) == State::Idle, "slow passes: 1.6 s since the restart");
-        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 4800) == State::Bypassed, "slow passes: a bypass still shows (4th pass)");
-        One(s, In(L"{A}", 0, std::nullopt), 6400);
-        One(s, In(L"{A}", 1, std::nullopt), 8000);
-        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 9600) == State::Idle, "after an end, the count starts over");
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 1600) == State::Idle, "slow passes: 1.5 s counted");
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 3200) == State::Bypassed, "slow passes: 3 s counted");
+        One(s, In(L"{A}", 0, std::nullopt), 4800);
+        One(s, In(L"{A}", 1, std::nullopt), 6400);
+        EXPECT(One(s, In(L"{A}", 1, std::nullopt), 8000) == State::Idle, "after an end, the count starts over");
+    }
+    {   // Sleep and resume: the session stayed Active, the meters are as old as the sleep. A microphone that needs
+        // a few seconds to deliver sound again is not a bypass; a real one still shows, 8 s after the wake.
+        Model m;
+        Hold(m, In(L"{A}", 1, Quiet()), 0, 1000);
+        bool red = false;
+        for (uint64_t t = 600000; t < 604000; t += 250)   // 10 min asleep, then 4 s without meters
+            red |= One(m, In(L"{A}", 1, std::nullopt), t) == State::Bypassed;
+        EXPECT(!red, "a slow device after a wake made a bypass");
+        EXPECT(One(m, In(L"{A}", 1, Quiet()), 604000) == State::Working, "meters back: in use");
+        Model r;
+        Hold(r, In(L"{A}", 1, Quiet()), 0, 1000);
+        One(r, In(L"{A}", 1, std::nullopt), 600000);
+        Hold(r, In(L"{A}", 1, std::nullopt), 600250, 607750);
+        EXPECT(r.Mics()[0].state != State::Bypassed, "held until 8 s after the wake");
+        EXPECT(One(r, In(L"{A}", 1, std::nullopt), 608000) == State::Bypassed, "a real bypass shows 8 s after the wake");
+    }
+    {   // Echo red turning into bypass red: no plain pass in between (final review finding 5).
+        Model m;
+        Hold(m, In(L"{A}", 1, Alerting()), 0, 1000);
+        std::vector<Transition> all;
+        for (uint64_t t = 1250; t <= 4000; t += 250)
+        {
+            auto tr = m.Update({In(L"{A}", 1, std::nullopt)}, false, t);
+            all.insert(all.end(), tr.begin(), tr.end());
+        }
+        EXPECT(all.size() == 1 && all[0].from == State::EchoTiming && all[0].to == State::Bypassed,
+               "echo -> bypass directly (%zu transitions)", all.size());
     }
     {   // A normal start: telemetry 0.1-0.3 s after the session, any pass rate: never Bypassed.
         int bad = 0;
@@ -530,19 +564,20 @@ static void TestBlink()
     Hold(m, In(L"{A}", 1, std::nullopt), 0, 2000);
     EXPECT(m.IconState() == State::Bypassed && m.Blinking(2000), "a new bypass blinks");
     EXPECT(m.Blinking(61999) && !m.Blinking(62000), "blinks exactly 60 s");
-    One(m, In(L"{A}", 1, std::nullopt), 70000);
+    // Passes every 250 ms throughout: a long jump of the clock would be a sleep and hold new bypasses back.
+    Hold(m, In(L"{A}", 1, std::nullopt), 2250, 70000);
     EXPECT(m.IconState() == State::Bypassed && !m.Blinking(70000), "steady red after 60 s");
-    One(m, In(L"{A}", 0, std::nullopt), 71000);
+    Hold(m, In(L"{A}", 0, std::nullopt), 70250, 71000);
     EXPECT(m.IconState() == State::Idle && m.BlinkUntilMs() == 0, "bypass over: plain icon");
-    Hold(m, In(L"{A}", 1, std::nullopt), 72000, 74000);
-    EXPECT(m.Blinking(74000), "the next bypass blinks again");
-    m.FlyoutOpened(80000);
-    EXPECT(!m.Blinking(80000) && m.IconState() == State::Bypassed, "flyout opened: steady red");
-    One(m, In(L"{A}", 1, std::nullopt), 90000);
+    Hold(m, In(L"{A}", 1, std::nullopt), 71250, 73250);
+    EXPECT(m.Blinking(73250), "the next bypass blinks again");
+    m.FlyoutOpened(74000);
+    EXPECT(!m.Blinking(74000) && m.IconState() == State::Bypassed, "flyout opened: steady red");
+    Hold(m, In(L"{A}", 1, std::nullopt), 73500, 90000);
     EXPECT(!m.Blinking(90000), "stays steady after the flyout closed");
-    One(m, In(L"{A}", 1, Quiet()), 91000);
-    Hold(m, In(L"{A}", 1, std::nullopt), 91250, 93250);
-    EXPECT(m.Blinking(93250), "a bypass after the flyout was opened blinks again");
+    One(m, In(L"{A}", 1, Quiet()), 90250);
+    Hold(m, In(L"{A}", 1, std::nullopt), 90500, 92500);
+    EXPECT(m.Blinking(92500), "a bypass after the flyout was opened blinks again");
     // A flyout opened before a bypass begins does not silence it.
     Model n;
     n.FlyoutOpened(0);
@@ -778,6 +813,42 @@ static void TestLabels()
     EXPECT(StateOf(st, L"{ab}") == State::EchoTiming && StateOf(st, L"{CD}") == State::Idle && StateOf(st, L"") == State::Idle, "StateOf");
 }
 
+static void TestIconAlpha()
+{
+    std::printf("[13] tray icon pixels: straight alpha for Windows, the dot drawn over whole bars\n");
+    uint32_t px[4] = {glyph::Premul(0xFFFFFF, 0.5f), glyph::Premul(0x0078D4, 1.0f), 0u, glyph::Premul(0x202020, 0.25f)};
+    glyph::ToStraightAlpha(px, 4);
+    EXPECT((px[0] >> 24) == 128 && (px[0] & 0xFFFFFF) == 0xFFFFFF, "50 %% white keeps full white (0x%08X)", px[0]);
+    EXPECT(px[1] == 0xFF0078D4, "opaque pixel unchanged (0x%08X)", px[1]);
+    EXPECT(px[2] == 0, "transparent stays 0");
+    EXPECT((px[3] >> 24) == 64 && std::abs(static_cast<int>(px[3] & 0xFF) - 0x20) <= 2, "25 %% dark grey keeps its colour (0x%08X)", px[3]);
+    for (int size : {16, 20, 24, 32, 48})
+    {
+        std::vector<uint32_t> icon(static_cast<size_t>(size) * size);
+        glyph::Render(size, icon.data(), 0xFFFFFF);
+        glyph::StatusDot(size, icon.data(), 0xE84855, 0xFFFFFF);
+        const glyph::Dot d = glyph::DotAt(size);
+        const uint32_t centre = icon[static_cast<size_t>(d.cy) * size + static_cast<size_t>(d.cx)];
+        EXPECT((centre & 0xFFFFFF) == 0xE84855 && (centre >> 24) == 255, "%d px: red dot centre (0x%08X)", size, centre);
+        int gapPixels = 0, gapInked = 0, barInk = 0;   // the gap between the dot's ring and the bars stays (nearly) empty
+        for (int y = 0; y < size; ++y)
+            for (int x = 0; x < size; ++x)
+            {
+                const float dist = std::hypot(x + 0.5f - d.cx, y + 0.5f - d.cy);
+                const uint32_t a = icon[static_cast<size_t>(y) * size + x] >> 24;
+                if (std::abs(dist - (d.outer + d.cut) / 2.0f) <= 0.25f)
+                {
+                    ++gapPixels;
+                    gapInked += a > 70;
+                }
+                else if (dist > d.cut + 0.5f && a == 255)
+                    ++barInk;
+            }
+        EXPECT(gapPixels > 0 && gapInked == 0, "%d px: the gap around the dot is clear (%d of %d inked)", size, gapInked, gapPixels);
+        EXPECT(barInk > 0, "%d px: bars drawn", size);
+    }
+}
+
 int main()
 {
     TestWcag();
@@ -792,6 +863,7 @@ int main()
     TestHoverText();
     TestRanking();
     TestLabels();
+    TestIconAlpha();
     if (g_failures == 0)
         std::printf("AppTests: %d checks, ALL PASSED\n", g_checks);
     else
