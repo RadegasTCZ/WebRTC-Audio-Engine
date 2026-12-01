@@ -17,33 +17,47 @@
 #include "../src/Settings.h"
 #include "../src/Telemetry.h"
 #include "Glyph.h"
+#include "Theme.h"
 #include "TrayLog.h"
+#include "TrayStatus.h"
 #include "version.h"
 
 namespace
 {
     constexpr UINT WM_TRAY = WM_APP + 1;
+    constexpr UINT WM_STATUS = WM_APP + 2;   // the watcher: something the tray shows changed (traystatus::Get)
     constexpr UINT kTrayId = 1;
     constexpr UINT_PTR kMeterTimer = 1, kTipTimer = 2, kAddIconTimer = 3;
     // Theme changes (2026-12-01): the settings broadcasts only (re)start kThemeTimer; when it fires everything is
     // read again, and once more 1.5 s later (kThemeRecheck) for late writers such as the wallpaper accent.
     constexpr UINT_PTR kThemeTimer = 4, kThemeRecheck = 5;
+    constexpr UINT_PTR kBlinkTimer = 6;   // the red dot blinks 500/500 ms while a bypass is in its blink phase
     constexpr UINT kTipDelayMs = 400;
     enum MenuCmd : UINT { CMD_OPEN = 1, CMD_EXIT };
 
     HINSTANCE g_inst = nullptr;
     HWND g_flyout = nullptr;
-    HICON g_icon = nullptr;
     NOTIFYICONDATAW g_nid{};
     UINT g_taskbarCreated = 0;
     ULONGLONG g_hiddenAt = 0;  // a click on the tray icon right after the flyout lost focus should not reopen it
 
     // ---------------------------------------------------------------- tray icon (drawn at runtime)
 
+    // Status dot (spec F2): none when idle, fixed blue while working, red for a problem (not the accent: a red or
+    // green accent must not look like an alert). Three images, rebuilt on a theme or DPI change.
+    enum IconImage { IMG_PLAIN, IMG_BLUE, IMG_RED, IMG_COUNT };
+    HICON g_icons[IMG_COUNT] = {};
+    traystatus::View g_status;   // the watcher's last state, as the tray shows it
+    bool g_blinkOn = true;       // blink phase: the red dot is shown
+    int g_shownImage = -1;       // what the tray shows now (-1: nothing yet)
+    std::wstring g_shownTip;
+
     // The taskbar follows the Windows mode (SystemUsesLightTheme), which can differ from the app mode.
     bool TaskbarIsDark() { return ui::CurrentTheme(ui::Mode::Windows).dark; }
 
-    HICON MakeIcon(int size)
+    uint32_t Rgb(COLORREF c) { return (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c); }
+
+    HICON MakeIcon(int size, IconImage image)
     {
         BITMAPV5HEADER bi{};
         bi.bV5Size = sizeof(bi);
@@ -63,7 +77,11 @@ namespace
             return nullptr;  // no icon this time (out of GDI resources); the tray keeps working
         }
         // Plain bars in the taskbar's text color (no tile: tray icons are monochrome on Windows 11).
-        glyph::Render(size, static_cast<uint32_t*>(bits), TaskbarIsDark() ? 0xFFFFFF : 0x202020);
+        const uint32_t ink = TaskbarIsDark() ? 0xFFFFFF : 0x202020;
+        const glyph::Dot dot = glyph::DotAt(size);
+        glyph::Render(size, static_cast<uint32_t*>(bits), ink, 0, image == IMG_PLAIN ? nullptr : &dot);
+        if (image != IMG_PLAIN)   // the ring in the bars' colour keeps the dot visible on an accent-coloured taskbar
+            glyph::StatusDot(size, static_cast<uint32_t*>(bits), Rgb(image == IMG_BLUE ? theme::kStatusBlue : theme::kStatusRed), ink);
         HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
         ICONINFO ii{TRUE, 0, 0, mask, color};
         HICON icon = CreateIconIndirect(&ii);
@@ -72,24 +90,93 @@ namespace
         return icon;
     }
 
-    // Redraws the icon image for the current theme / DPI. Keeps the old image if drawing fails.
-    void UpdateIconImage()
+    // Redraws the icon images for the current theme / DPI. Keeps an old image if drawing fails.
+    void UpdateIconImages()
     {
-        if (HICON icon = MakeIcon(GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem())))
+        const int size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        for (int i = 0; i < IMG_COUNT; ++i)
+            if (HICON icon = MakeIcon(size, static_cast<IconImage>(i)))
+            {
+                if (g_icons[i]) DestroyIcon(g_icons[i]);
+                g_icons[i] = icon;
+            }
+    }
+
+    // A bypass blinks while in its blink phase (first 60 s, until the flyout opens) and "Animation effects" is on.
+    bool BlinkPhase()
+    {
+        return g_status.icon == micstatus::State::Bypassed && ui::AnimationsEnabled() && GetTickCount64() < g_status.blinkUntilMs;
+    }
+
+    IconImage WantedImage()
+    {
+        switch (g_status.icon)
         {
-            if (g_icon) DestroyIcon(g_icon);
-            g_icon = icon;
+        case micstatus::State::Working: return IMG_BLUE;
+        case micstatus::State::EchoTiming: return IMG_RED;
+        case micstatus::State::Bypassed: return BlinkPhase() && !g_blinkOn ? IMG_PLAIN : IMG_RED;
+        default: return IMG_PLAIN;
         }
+    }
+
+    // Shows the wanted image and hover text; NIM_MODIFY only when either changed (force: the images were redrawn).
+    void ShowStatus(bool force = false)
+    {
+        const IconImage image = WantedImage();
+        const bool imageChanged = force || image != g_shownImage, tipChanged = g_status.hoverText != g_shownTip;
+        if (!imageChanged && !tipChanged)
+            return;
+        NOTIFYICONDATAW nid = g_nid;
+        nid.uFlags = 0;
+        if (imageChanged)
+        {
+            nid.uFlags |= NIF_ICON;
+            nid.hIcon = g_icons[image];
+        }
+        if (tipChanged)
+        {
+            nid.uFlags |= NIF_TIP | NIF_SHOWTIP;
+            wcsncpy_s(nid.szTip, g_status.hoverText.c_str(), _TRUNCATE);
+        }
+        if (Shell_NotifyIconW(NIM_MODIFY, &nid))
+        {
+            if (traylog::TestLog() && image != g_shownImage)
+            {
+                static const wchar_t* const names[IMG_COUNT] = {L"plain", L"blue", L"red"};
+                traylog::Write(L"[test] icon %s%s", names[image], BlinkPhase() ? L" (blinking)" : L"");
+            }
+            g_shownImage = image;
+            g_shownTip = g_status.hoverText;
+        }
+    }
+
+    // Starts or stops the blink timer for the current state. A blink starts with the dot shown.
+    bool g_blinking = false;
+    void UpdateBlink()
+    {
+        const bool blink = BlinkPhase();
+        if (blink && !g_blinking)
+            SetTimer(g_flyout, kBlinkTimer, 500, nullptr);
+        else if (!blink && g_blinking)
+            KillTimer(g_flyout, kBlinkTimer);
+        if (blink != g_blinking)
+            g_blinkOn = true;
+        g_blinking = blink;
+    }
+
+    // A new state from the watcher (or the flyout opened): show it, start or stop blinking.
+    void StatusChanged(bool force = false)
+    {
+        g_status = traystatus::Get();
+        UpdateBlink();
+        ShowStatus(force);
     }
 
     // The theme (modes, accent, animations) or the DPI changed: redraw the icon, the flyout and the settings window.
     void ThemeChanged()
     {
-        UpdateIconImage();
-        NOTIFYICONDATAW nid = g_nid;
-        nid.uFlags = NIF_ICON;
-        nid.hIcon = g_icon;
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        UpdateIconImages();
+        StatusChanged(true);   // new images; "Animation effects" may have changed: blink or not
         ui::CloseList();   // it would keep the old colours
         ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme(ui::Mode::Windows));
         InvalidateRect(g_flyout, nullptr, FALSE);
@@ -102,14 +189,18 @@ namespace
     int g_addTries = 0;
     void AddTrayIcon()
     {
-        UpdateIconImage();
+        UpdateIconImages();
+        // With the current state (spec F2): after an Explorer restart the icon comes back as it was.
+        const IconImage image = WantedImage();
         g_nid = {sizeof(g_nid)};
         g_nid.hWnd = g_flyout;
         g_nid.uID = kTrayId;
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         g_nid.uCallbackMessage = WM_TRAY;
-        g_nid.hIcon = g_icon;
-        wcscpy_s(g_nid.szTip, L"WebRTC Audio Engine");
+        g_nid.hIcon = g_icons[image];
+        wcsncpy_s(g_nid.szTip, g_status.hoverText.c_str(), _TRUNCATE);
+        g_shownImage = image;
+        g_shownTip = g_status.hoverText;
         // A timed-out NIM_ADD can still have added the icon: then NIM_MODIFY succeeds.
         if (!Shell_NotifyIconW(NIM_ADD, &g_nid) && !Shell_NotifyIconW(NIM_MODIFY, &g_nid))
         {
@@ -494,6 +585,9 @@ namespace
     void ShowFlyout()
     {
         tray::RefreshThemeNow();   // never open with old colours, even if a settings message was missed
+        traystatus::FlyoutOpened();   // the user looked: a running bypass stops blinking (steady red)
+        traystatus::Poke();           // and the microphones are read again now
+        StatusChanged();
         RefreshMics(true);
         ReloadSettings();
         ReadLive();
@@ -586,6 +680,9 @@ namespace
         }
         switch (msg)
         {
+        case WM_STATUS:
+            StatusChanged();
+            return 0;
         case WM_TRAY:
             // NOTIFYICON_VERSION_4: a left click arrives as NIN_SELECT (after WM_LBUTTONDOWN/UP, which we
             // ignore: handling both would open and immediately close the flyout). Keyboard: NIN_KEYSELECT.
@@ -638,6 +735,15 @@ namespace
             {
                 KillTimer(hwnd, kAddIconTimer);
                 AddTrayIcon();
+                return 0;
+            }
+            if (wp == kBlinkTimer)
+            {
+                if (BlinkPhase())
+                    g_blinkOn = !g_blinkOn;
+                else
+                    UpdateBlink();   // the 60 s are over: steady red
+                ShowStatus();
                 return 0;
             }
             if (wp == kThemeTimer || wp == kThemeRecheck)
@@ -730,7 +836,10 @@ namespace
             return 1;
         case WM_ENDSESSION:   // sign-out or shutdown ends the process without ExitApp
             if (wp)
+            {
+                traystatus::Stop();   // end lines for a bypass still running
                 traylog::Write(L"Tray stopped (Windows is signing out or shutting down)");
+            }
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -772,19 +881,25 @@ namespace tray
         }
         traylog::Write(L"Tray started, version %hs%s", WAE_VERSION_STR, elevated ? L", elevated" : L"");
         traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
+        if (!traystatus::Start(g_flyout, WM_STATUS))
+            traylog::Write(L"Watcher: could not start; the tray shows no microphone status");
         return true;
     }
 
     void Shutdown()
     {
+        traystatus::Stop();   // before the window goes: logs the end of a bypass still running
         traylog::Write(L"Tray stopped");
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        if (g_icon) DestroyIcon(g_icon);
         if (g_flyout) DestroyWindow(g_flyout);
+        for (HICON& icon : g_icons)
+        {
+            if (icon) DestroyIcon(icon);
+            icon = nullptr;
+        }
         for (HFONT f : {g_fonts.title, g_fonts.body, g_fonts.note, g_fonts.icons})
             if (f) DeleteObject(f);
         g_fonts = {};
-        g_icon = nullptr;
         g_flyout = nullptr;
     }
 
