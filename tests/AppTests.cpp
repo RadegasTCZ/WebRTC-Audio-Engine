@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RadegasTCZ
-// Offline tests for the settings app's pure logic: the accent contrast guard (app/Theme).
-// No window, no audio, no registry.
+// Offline tests for the settings app's pure logic: the accent contrast guard (app/Theme) and the microphone
+// status model (app/MicStatus). No window, no audio, no registry; time is passed in.
+#include "../app/MicStatus.h"
 #include "../app/Theme.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 static int g_failures = 0, g_checks = 0;
 #define EXPECT(cond, ...) do { ++g_checks; if (!(cond)) { std::printf("  FAIL: " __VA_ARGS__); std::printf("\n"); ++g_failures; } } while (0)
+
+using namespace micstatus;
 
 // ================================================================================================ theme
 
@@ -268,12 +273,489 @@ static void TestGuardInvariants()
     std::printf("    %zu palettes checked; on-accent never below %.2f:1\n", presets.size() + grid.size() + random.size(), worstKnob);
 }
 
+// ================================================================================================ status
+
+static telemetry::Values Quiet()   // sound playing, timing fine
+{
+    telemetry::Values v{};
+    v.aecRunning = 1;
+    v.referenceDbfs = -30;
+    v.refTargetMs = 40;
+    v.refBacklogMs = 41;
+    return v;
+}
+static telemetry::Values Alerting(float backlog = 75) { telemetry::Values v = Quiet(); v.refBacklogMs = backlog; return v; }
+
+static MicInput In(const wchar_t* guid, int sessions, std::optional<telemetry::Values> tel, const wchar_t* name = L"Mic", bool uses = true, bool connected = true)
+{
+    MicInput m;
+    m.guid = guid;
+    m.name = name;
+    m.usesEffect = uses;
+    m.connected = connected;
+    m.activeSessions = sessions;
+    m.telemetry = tel;
+    return m;
+}
+
+static State One(Model& m, const MicInput& in, uint64_t t, bool busy = false)
+{
+    m.Update({in}, busy, t);
+    return m.Mics().empty() ? State::Idle : m.Mics()[0].state;
+}
+
+static const char* Name(State s)
+{
+    switch (s)
+    {
+    case State::Bypassed: return "Bypassed";
+    case State::EchoTiming: return "EchoTiming";
+    case State::Working: return "Working";
+    default: return "Idle";
+    }
+}
+
+static void TestEchoAlert()
+{
+    std::printf("[5] EchoAlert: playing reference, target > 60, valid backlog > target + 20, capped; sentinel\n");
+    EXPECT(!EchoAlert(Quiet()), "quiet values alert");
+    telemetry::Values v = Quiet();
+    v.refBacklogMs = 60;    EXPECT(!EchoAlert(v), "backlog = target + 20 is not above");
+    v.refBacklogMs = 60.5f; EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "backlog 60.5 over a 40 target");
+    v.referenceDbfs = -80;  EXPECT(!EchoAlert(v), "nothing playing must not alert (the false red after the speakers stop)");
+    v.referenceDbfs = std::nanf(""); EXPECT(!EchoAlert(v), "NaN reference level");
+    v = Alerting(); v.aecRunning = 0; EXPECT(!EchoAlert(v), "no reference running");
+    v = Quiet(); v.refBacklogMs = -1;     EXPECT(!EchoAlert(v), "sentinel backlog -1");
+    v.refBacklogMs = -0.02f;              EXPECT(!EchoAlert(v), "sentinel -1 sample = -0.02 ms");
+    v.refBacklogMs = -500;                EXPECT(!EchoAlert(v), "sentinel -500");
+    v.refTargetMs = 61;                   EXPECT(EchoAlertCause(v) == EchoCause::Target, "target 61 with no backlog");
+    v.refTargetMs = 60;                   EXPECT(!EchoAlert(v), "target 60 is not above");
+    v = Quiet(); v.refBacklogMs = std::nanf(""); EXPECT(!EchoAlert(v), "NaN backlog");
+    v.refBacklogMs = INFINITY;            EXPECT(!EchoAlert(v), "infinite backlog (clamped like today: not finite = low end)");
+    v.refBacklogMs = 5000;                EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "huge backlog (clamped to 999)");
+    v = Quiet(); v.refTargetMs = std::nanf(""); v.refBacklogMs = 21; EXPECT(EchoAlert(v), "NaN target reads as 0 (today's clamp)");
+    v = Quiet(); v.timingCapped = 1; v.refBacklogMs = -1; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped alerts with the sentinel too");
+    v.refTargetMs = 90; v.refBacklogMs = 200; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped is named first");
+    v.timingCapped = 0; EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "a high backlog is named before a high target");
+}
+
+static void TestStateTable()
+{
+    std::printf("[6] state table with an injected clock\n");
+    {   // Working: on at once, off at once.
+        Model m;
+        auto tr = m.Update({In(L"{A}", 1, Quiet())}, false, 1000);
+        EXPECT(m.Mics()[0].state == State::Working && tr.size() == 1 && tr[0].from == State::Idle && tr[0].to == State::Working, "Working on at once");
+        EXPECT(One(m, In(L"{A}", 1, Quiet()), 1250) == State::Working, "Working holds");
+        tr = m.Update({In(L"{A}", 0, std::nullopt)}, false, 1500);
+        EXPECT(m.Mics()[0].state == State::Idle && tr.size() == 1 && tr[0].durationMs == 500, "Working off at once (duration %llu)",
+               tr.empty() ? 0ull : static_cast<unsigned long long>(tr[0].durationMs));
+        EXPECT(One(m, In(L"{A}", 0, Quiet()), 1750) == State::Working, "Working without a session (telemetry alone counts)");
+    }
+    {   // Bypassed: on after 2 s continuous, off at once.
+        Model m;
+        EXPECT(One(m, In(L"{A}", 2, std::nullopt), 0) == State::Idle, "bypass at 0 s");
+        EXPECT(One(m, In(L"{A}", 2, std::nullopt), 1000) == State::Idle, "bypass at 1 s");
+        EXPECT(One(m, In(L"{A}", 2, std::nullopt), 1999) == State::Idle, "bypass at 1.999 s");
+        auto tr = m.Update({In(L"{A}", 2, std::nullopt)}, false, 2000);
+        EXPECT(m.Mics()[0].state == State::Bypassed, "bypass at 2 s");
+        EXPECT(tr.size() == 1 && tr[0].to == State::Bypassed && tr[0].activeSessions == 2 && !tr[0].processedBefore, "bypass start line");
+        tr = m.Update({In(L"{A}", 2, Quiet())}, false, 5000);
+        EXPECT(m.Mics()[0].state == State::Working && tr.size() == 1 && tr[0].from == State::Bypassed && tr[0].durationMs == 3000,
+               "bypass off at once when processed");
+        m.Update({In(L"{A}", 2, std::nullopt)}, false, 6000);
+        EXPECT(One(m, In(L"{A}", 2, std::nullopt), 8000) == State::Bypassed, "bypassed again");
+        EXPECT(One(m, In(L"{A}", 0, std::nullopt), 8100) == State::Idle, "bypass off at once when not in use");
+    }
+    {   // The 2 s must be continuous: one processed pass restarts it.
+        Model m;
+        One(m, In(L"{A}", 1, std::nullopt), 0);
+        One(m, In(L"{A}", 1, std::nullopt), 1500);
+        One(m, In(L"{A}", 1, Quiet()), 1750);
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 2000) == State::Idle, "bypass not continuous: still Idle at 2 s");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 3999) == State::Idle, "1.999 s after the restart");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4000) == State::Bypassed, "2 s after the restart");
+    }
+    {   // A normal start: telemetry 0.1-0.3 s after the session, any pass rate: never Bypassed.
+        int bad = 0;
+        for (uint64_t delay = 100; delay <= 300; delay += 50)
+            for (uint64_t period : {50ull, 250ull, 1000ull})
+            {
+                Model m;
+                State last = State::Idle;
+                for (uint64_t t = 0; t <= 10000; t += period)
+                {
+                    last = One(m, In(L"{A}", 1, t >= delay ? std::optional<telemetry::Values>(Quiet()) : std::nullopt), 1000000 + t);
+                    if (last == State::Bypassed) ++bad;
+                }
+                if (last != State::Working) ++bad;
+            }
+        EXPECT(bad == 0, "a normal start reached Bypassed (or did not end Working) %d times", bad);
+    }
+    {   // Stop: the session ends, the slot lingers 1.5 s: Working to the end of the linger, then Idle, never Bypassed.
+        Model m;
+        bool wrong = false;
+        uint64_t idleAt = 0;
+        for (uint64_t t = 0; t <= 9000; t += 250)
+        {
+            const int sessions = t < 5000 ? 1 : 0;
+            const bool fresh = t < 6500;
+            const State s = One(m, In(L"{A}", sessions, fresh ? std::optional<telemetry::Values>(Quiet()) : std::nullopt), t);
+            if (s == State::Bypassed || (t < 6500 && s != State::Working)) wrong = true;
+            if (s == State::Idle && !idleAt) idleAt = t;
+        }
+        EXPECT(!wrong && idleAt == 6500, "stop with a 1.5 s linger (Idle at %llu)", static_cast<unsigned long long>(idleAt));
+    }
+    {   // Stop the other way round: the telemetry ends first, the session lingers 1.9 s: still never Bypassed.
+        Model m;
+        bool everBypassed = false;
+        for (uint64_t t = 0; t <= 9000; t += 100)
+            everBypassed |= One(m, In(L"{A}", t < 6900 ? 1 : 0, t < 5000 ? std::optional<telemetry::Values>(Quiet()) : std::nullopt), t) == State::Bypassed;
+        EXPECT(!everBypassed, "session lingering 1.9 s after the telemetry ended gave Bypassed");
+    }
+    {   // Echo timing: on at once, off 2 s after the last alerting pass, keeps the values that raised it.
+        Model m;
+        One(m, In(L"{A}", 1, Quiet()), 0);
+        auto tr = m.Update({In(L"{A}", 1, Alerting(75))}, false, 250);
+        EXPECT(m.Mics()[0].state == State::EchoTiming && tr.size() == 1 && tr[0].from == State::Working, "echo on at once");
+        EXPECT(m.Mics()[0].echoCause == EchoCause::Backlog && m.Mics()[0].echoValues.refBacklogMs == 75, "echo values kept");
+        One(m, In(L"{A}", 1, Alerting(80)), 500);
+        EXPECT(One(m, In(L"{A}", 1, Quiet()), 750) == State::EchoTiming, "echo held after the condition ends");
+        EXPECT(m.Mics()[0].echoValues.refBacklogMs == 80, "the red text keeps the last raising value during the hold (%.0f)", m.Mics()[0].echoValues.refBacklogMs);
+        EXPECT(One(m, In(L"{A}", 1, Quiet()), 2499) == State::EchoTiming, "echo held at 1.999 s");
+        tr = m.Update({In(L"{A}", 1, Quiet())}, false, 2500);
+        EXPECT(m.Mics()[0].state == State::Working && tr.size() == 1 && tr[0].from == State::EchoTiming && tr[0].durationMs == 2250, "echo off 2 s after");
+        EXPECT(m.Mics()[0].echoCause == EchoCause::None, "no echo cause after the hold");
+        // A one-pass dip inside the alert does not end it.
+        Model f;
+        One(f, In(L"{A}", 1, Alerting()), 0);
+        One(f, In(L"{A}", 1, Quiet()), 250);
+        auto tf = f.Update({In(L"{A}", 1, Alerting())}, false, 500);
+        EXPECT(f.Mics()[0].state == State::EchoTiming && tf.empty(), "a dip of one pass made a false end/start pair");
+    }
+    {   // Echo values that do not alert: nothing playing, or only the sentinel.
+        Model m;
+        telemetry::Values v = Quiet();
+        v.referenceDbfs = -90;
+        v.refTargetMs = 100;
+        EXPECT(One(m, In(L"{A}", 1, v), 0) == State::Working, "target 100 with nothing playing is Working");
+        v = Quiet();
+        v.refBacklogMs = -1;
+        EXPECT(One(m, In(L"{A}", 1, v), 250) == State::Working, "sentinel backlog is Working");
+    }
+    {   // Echo hold: runs on when only the telemetry ends; ends at once when the microphone is no longer watched.
+        Model m;
+        One(m, In(L"{A}", 1, Alerting()), 0);
+        EXPECT(One(m, In(L"{A}", 0, std::nullopt), 250) == State::EchoTiming, "hold runs on after the telemetry ends");
+        EXPECT(One(m, In(L"{A}", 0, std::nullopt), 2000) == State::Idle, "hold over after 2 s");
+        One(m, In(L"{A}", 1, Alerting()), 3000);
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt, L"Mic", true, false), 3250) == State::Idle, "disconnected: echo ends at once");
+    }
+    {   // Not watched (not connected, or the effect not selected): never a state.
+        Model m;
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt, L"Mic", false, true), 0) == State::Idle, "effect not selected, t=0");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt, L"Mic", false, true), 5000) == State::Idle, "effect not selected: never Bypassed");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt, L"Mic", true, false), 10000) == State::Idle, "not connected: never Bypassed");
+        EXPECT(!m.Mics()[0].watched, "not connected is not watched");
+    }
+    {   // processedBefore: the slot vanished under a running stream (true) vs a raw start (false).
+        Model m;
+        One(m, In(L"{A}", 1, Quiet()), 0);
+        One(m, In(L"{A}", 1, Quiet()), 1000);
+        One(m, In(L"{A}", 1, std::nullopt), 1250);
+        auto tr = m.Update({In(L"{A}", 1, std::nullopt)}, false, 3250);
+        EXPECT(tr.size() == 1 && tr[0].to == State::Bypassed && tr[0].processedBefore && tr[0].activeSessions == 1, "processedBefore after a lost slot");
+    }
+}
+
+static void TestUnknown()
+{
+    std::printf("[7] all 8 slots busy: a microphone without a slot is unknown, never flagged\n");
+    Model m;
+    for (uint64_t t = 0; t <= 5000; t += 250) EXPECT(One(m, In(L"{A}", 1, std::nullopt), t, true) == State::Idle, "unknown flagged at %llu", static_cast<unsigned long long>(t));
+    EXPECT(m.Mics()[0].unknown, "unknown not reported");
+    EXPECT(One(m, In(L"{A}", 1, std::nullopt), 5250) == State::Idle && !m.Mics()[0].unknown, "slots free again: the 2 s start now");
+    EXPECT(One(m, In(L"{A}", 1, std::nullopt), 7249) == State::Idle, "not before 2 s after the slots freed");
+    EXPECT(One(m, In(L"{A}", 1, std::nullopt), 7250) == State::Bypassed, "Bypassed 2 s after the slots freed");
+    EXPECT(One(m, In(L"{A}", 1, std::nullopt), 7500, true) == State::Idle, "all busy again: the bypass ends at once");
+    EXPECT(One(m, In(L"{A}", 1, Quiet()), 7750, true) == State::Working && !m.Mics()[0].unknown, "with its own slot it is Working, not unknown");
+}
+
+static void TestBlink()
+{
+    std::printf("[8] blink: first 60 s or until the flyout opens; the next bypass blinks again\n");
+    Model m;
+    One(m, In(L"{A}", 1, std::nullopt), 0);
+    One(m, In(L"{A}", 1, std::nullopt), 2000);
+    EXPECT(m.IconState() == State::Bypassed && m.Blinking(2000), "a new bypass blinks");
+    EXPECT(m.Blinking(61999) && !m.Blinking(62000), "blinks exactly 60 s");
+    One(m, In(L"{A}", 1, std::nullopt), 70000);
+    EXPECT(m.IconState() == State::Bypassed && !m.Blinking(70000), "steady red after 60 s");
+    One(m, In(L"{A}", 0, std::nullopt), 71000);
+    EXPECT(m.IconState() == State::Idle && m.BlinkUntilMs() == 0, "bypass over: plain icon");
+    One(m, In(L"{A}", 1, std::nullopt), 72000);
+    One(m, In(L"{A}", 1, std::nullopt), 74000);
+    EXPECT(m.Blinking(74000), "the next bypass blinks again");
+    m.FlyoutOpened(80000);
+    EXPECT(!m.Blinking(80000) && m.IconState() == State::Bypassed, "flyout opened: steady red");
+    One(m, In(L"{A}", 1, std::nullopt), 90000);
+    EXPECT(!m.Blinking(90000), "stays steady after the flyout closed");
+    One(m, In(L"{A}", 1, Quiet()), 91000);
+    One(m, In(L"{A}", 1, std::nullopt), 91250);
+    One(m, In(L"{A}", 1, std::nullopt), 93250);
+    EXPECT(m.Blinking(93250), "a bypass after the flyout was opened blinks again");
+    // A flyout opened before a bypass begins does not silence it.
+    Model n;
+    n.FlyoutOpened(0);
+    One(n, In(L"{A}", 1, std::nullopt), 100);
+    One(n, In(L"{A}", 1, std::nullopt), 2100);
+    EXPECT(n.Blinking(2100), "flyout opened earlier silenced a later bypass");
+    // Two microphones: an old steady bypass and a new one: the new one makes the icon blink.
+    Model two;
+    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 0, std::nullopt)}, false, 0);
+    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 0, std::nullopt)}, false, 2000);
+    two.FlyoutOpened(3000);
+    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 1, std::nullopt)}, false, 4000);
+    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 1, std::nullopt)}, false, 6000);
+    EXPECT(two.Blinking(6000) && two.BlinkUntilMs() == 66000, "second microphone's bypass blinks (until %llu)",
+           static_cast<unsigned long long>(two.BlinkUntilMs()));
+}
+
+static void TestTwoMics()
+{
+    std::printf("[9] two microphones: the worst state wins; state kept per GUID across set changes\n");
+    struct Case { std::optional<telemetry::Values> a; int aSessions; std::optional<telemetry::Values> b; int bSessions; State icon; } const cases[] = {
+        {std::nullopt, 0, std::nullopt, 0, State::Idle},
+        {Quiet(), 1, std::nullopt, 0, State::Working},
+        {Quiet(), 1, Alerting(), 1, State::EchoTiming},
+        {Alerting(), 1, std::nullopt, 1, State::Bypassed},
+        {std::nullopt, 1, Quiet(), 1, State::Bypassed},
+    };
+    for (const Case& c : cases)
+    {
+        Model m;
+        for (uint64_t t = 0; t <= 2000; t += 500)
+            m.Update({In(L"{A}", c.aSessions, c.a, L"Laptop"), In(L"{B}", c.bSessions, c.b, L"Headset")}, false, t);
+        EXPECT(m.IconState() == c.icon, "icon %s, expected %s", Name(m.IconState()), Name(c.icon));
+    }
+
+    // A bypass in progress survives a refresh of the microphone set (new order, a new one, other case/name).
+    Model m;
+    m.Update({In(L"{AAAA}", 1, std::nullopt, L"Headset"), In(L"{BBBB}", 1, Quiet(), L"Laptop")}, false, 0);
+    auto tr = m.Update({In(L"{CCCC}", 0, std::nullopt, L"USB"), In(L"{bbbb}", 1, Quiet(), L"Laptop"), In(L"{aaaa}", 1, std::nullopt, L"Headset (renamed)")}, false, 1000);
+    EXPECT(tr.empty(), "a set refresh made %zu false transition(s)", tr.size());
+    tr = m.Update({In(L"{CCCC}", 0, std::nullopt, L"USB"), In(L"{bbbb}", 1, Quiet(), L"Laptop"), In(L"{aaaa}", 1, std::nullopt, L"Headset (renamed)")}, false, 2000);
+    EXPECT(m.Mics()[2].state == State::Bypassed && tr.size() == 1 && tr[0].name == L"Headset (renamed)", "bypass kept its 2 s across the refresh");
+    EXPECT(m.Mics()[1].state == State::Working && m.Mics()[1].sinceMs == 0, "Working kept its start across the refresh");
+    // A microphone that disappears ends its state; when it comes back it starts from scratch.
+    tr = m.Update({In(L"{bbbb}", 1, Quiet(), L"Laptop")}, false, 5000);
+    EXPECT(tr.size() == 1 && tr[0].guid == L"{aaaa}" && tr[0].from == State::Bypassed && tr[0].to == State::Idle && tr[0].durationMs == 3000,
+           "a vanished microphone ends its bypass");
+    m.Update({In(L"{bbbb}", 1, Quiet()), In(L"{AAAA}", 1, std::nullopt)}, false, 6000);
+    EXPECT(m.Mics()[1].state == State::Idle, "comes back: not Bypassed at once");
+    m.Update({In(L"{bbbb}", 1, Quiet()), In(L"{AAAA}", 1, std::nullopt)}, false, 8000);
+    EXPECT(m.Mics()[1].state == State::Bypassed, "comes back: Bypassed after its own 2 s");
+    // Tray exit during a bypass: end lines for every state.
+    tr = m.EndAll(9000);
+    EXPECT(tr.size() == 2 && m.Mics().empty() && m.IconState() == State::Idle, "EndAll");
+    bool sawBypass = false;
+    for (const Transition& x : tr) sawBypass |= x.from == State::Bypassed && x.to == State::Idle && x.durationMs == 1000;
+    EXPECT(sawBypass, "EndAll ends the bypass with its duration");
+    // Duplicates and an empty GUID are tolerated.
+    Model d;
+    d.Update({In(L"{A}", 1, Quiet()), In(L"{a}", 0, std::nullopt), In(L"", 1, std::nullopt)}, false, 0);
+    EXPECT(d.Mics().size() == 1 && d.Mics()[0].state == State::Working, "duplicate GUID or empty GUID");
+}
+
+static MicView V(const std::wstring& name, State s, const std::wstring& guid = L"")
+{
+    MicView v;
+    v.guid = guid.empty() ? L"{" + name + L"}" : guid;
+    v.name = name;
+    v.state = s;
+    return v;
+}
+
+static bool ValidUtf16(const std::wstring& s)
+{
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        const wchar_t c = s[i];
+        if (c >= 0xD800 && c <= 0xDBFF)
+        {
+            if (i + 1 >= s.size() || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF) return false;
+            ++i;
+        }
+        else if (c >= 0xDC00 && c <= 0xDFFF)
+            return false;
+    }
+    return true;
+}
+
+static void TestHoverText()
+{
+    std::printf("[10] hover text: title first, worst first, at most 127 characters\n");
+    Model m;
+    EXPECT(m.HoverText() == L"WebRTC Audio Engine", "empty model");
+    EXPECT(HoverText({V(L"Webcam", State::Idle)}) == L"WebRTC Audio Engine", "idle microphones are not listed");
+    const std::wstring four = HoverText({V(L"Laptop Mic", State::Working), V(L"Headset Microphone", State::Bypassed), V(L"USB Mic", State::EchoTiming),
+                                         V(L"Webcam", State::Idle)});
+    EXPECT(four == L"WebRTC Audio Engine\nHeadset Microphone: recorded without the effect\nUSB Mic: echo timing\nLaptop Mic: in use", "order: %ls", four.c_str());
+    EXPECT(HoverText({V(L"X", State::Working), V(L"Y", State::Working)}) == L"WebRTC Audio Engine\nX: in use\nY: in use", "ties keep list order");
+
+    const std::wstring longName(200, L'A');
+    const std::wstring one = HoverText({V(longName, State::Bypassed)});
+    EXPECT(one.size() == 127 && one.rfind(L"WebRTC Audio Engine\nAAAA", 0) == 0 && one.find(L"\x2026: recorded without the effect") != std::wstring::npos,
+           "one long name: %zu chars", one.size());
+
+    std::vector<MicView> six;
+    for (int i = 0; i < 6; ++i) six.push_back(V(L"Microphone number " + std::to_wstring(i) + L" with a long description", i == 5 ? State::Bypassed : State::Working));
+    const std::wstring capped = HoverText(six);
+    EXPECT(capped.size() <= 127, "six microphones: %zu chars", capped.size());
+    EXPECT(capped.rfind(L"WebRTC Audio Engine\nMicrophone number 5", 0) == 0 && capped.find(L": recorded without the effect") < capped.find(L": in use"),
+           "six: the bypassed one first: %ls", capped.c_str());
+    EXPECT(capped.find(L"\n+4 more") != std::wstring::npos, "six: '+N more' missing: %ls", capped.c_str());
+    // Two bypassed microphones with typical long Windows names both fit, shortened alike.
+    const std::wstring pair = HoverText({V(L"Microphone (Logitech G Pro X Wireless Gaming Headset)", State::Bypassed),
+                                         V(L"Microphone Array (Realtek(R) Audio)", State::Bypassed)});
+    EXPECT(pair.size() <= 127 && pair.find(L"Microphone (Logitech") != std::wstring::npos && pair.find(L"Microphone Array (Rea") != std::wstring::npos &&
+           pair.find(L" more") == std::wstring::npos, "two long names: %ls", pair.c_str());
+
+    // Emoji names (surrogate pairs) cut at every offset: never half a pair.
+    bool allValid = true, allFit = true;
+    for (int prefix = 0; prefix < 4; ++prefix)
+        for (int count = 30; count < 90; ++count)
+        {
+            std::wstring name(static_cast<size_t>(prefix), L'x');
+            for (int i = 0; i < count; ++i) name += L"\xD83C\xDFA4";
+            for (size_t max : {size_t(127), size_t(60), size_t(40), size_t(21)})
+            {
+                const std::wstring s = HoverText({V(name, State::Bypassed), V(name + L"2", State::EchoTiming)}, max);
+                allValid &= ValidUtf16(s);
+                allFit &= s.size() <= max;
+            }
+        }
+    EXPECT(allValid, "a surrogate pair was cut");
+    EXPECT(allFit, "a hover text was longer than allowed");
+    EXPECT(HoverText({V(L"Mic", State::Bypassed)}, 10) == L"WebRTC Aud", "tiny limit");
+    EXPECT(std::wstring(StateText(State::Bypassed)) == L"recorded without the effect" && std::wstring(StateText(State::Idle)).empty(), "state texts");
+}
+
+static std::vector<MicView> Status(std::initializer_list<std::pair<const wchar_t*, State>> s)
+{
+    std::vector<MicView> v;
+    for (const auto& [guid, state] : s)
+    {
+        MicView m;
+        m.guid = guid;
+        m.state = state;
+        v.push_back(m);
+    }
+    return v;
+}
+
+static void Expect(const Choice& c, const wchar_t* guid, int tier, const char* what)
+{
+    EXPECT(c.guid == guid && c.tier == tier, "%s: got '%ls' tier %d, expected '%ls' tier %d", what, c.guid.c_str(), c.tier, guid, tier);
+}
+
+static void TestRanking()
+{
+    std::printf("[11] open order: every tier and tie, both windows\n");
+    const std::vector<ListMic> list = {{L"{M0}", true, true}, {L"{M1}", true, true}, {L"{M2}", true, true}, {L"{M3}", true, true}, {L"{M4}", true, true}};
+    const Window F = Window::Flyout, S = Window::Settings;
+    const auto all = Status({{L"{M1}", State::Working}, {L"{M2}", State::EchoTiming}, {L"{M3}", State::Bypassed}});
+    for (Window w : {F, S})
+    {
+        Expect(OpenOn(w, list, all, L"{M0}", L"", L"{M4}"), L"{M3}", kTierBypassed, "tier 0 beats all");
+        Expect(OpenOn(w, list, Status({{L"{M1}", State::Working}, {L"{M2}", State::EchoTiming}}), L"{M0}", L"", L"{M4}"), L"{M2}", kTierEchoTiming, "tier 1");
+        Expect(OpenOn(w, list, Status({{L"{M1}", State::Working}}), L"{M0}", L"", L"{M4}"), L"{M1}", kTierWorking, "tier 2 beats the idle default");
+        Expect(OpenOn(w, list, {}, L"{M2}", L"", L"{M4}"), L"{M2}", kTierDefault, "tier 3 beats last picked");
+        Expect(OpenOn(w, list, {}, L"{X}", L"", L"{M4}"), L"{M4}", kTierLastPicked, "tier 4: default not in the list");
+    }
+    // Ties within a tier: default device, then communications default, then list order.
+    const auto two = Status({{L"{M1}", State::Working}, {L"{M3}", State::Working}});
+    Expect(OpenOn(F, list, two, L"", L"", L""), L"{M1}", kTierWorking, "tie: list order");
+    Expect(OpenOn(F, list, two, L"", L"{M3}", L""), L"{M3}", kTierWorking, "tie: communications default");
+    Expect(OpenOn(F, list, two, L"{M1}", L"{M3}", L""), L"{M1}", kTierWorking, "tie: default before communications default");
+    Expect(OpenOn(S, list, two, L"{M3}", L"{M1}", L""), L"{M3}", kTierWorking, "tie: default (settings)");
+    Expect(OpenOn(F, list, Status({{L"{M2}", State::Bypassed}, {L"{M4}", State::Bypassed}}), L"", L"{M4}", L""), L"{M4}", kTierBypassed, "tie in tier 0");
+    Expect(OpenOn(F, list, Status({{L"{M2}", State::EchoTiming}, {L"{M4}", State::EchoTiming}}), L"{M4}", L"", L""), L"{M4}", kTierEchoTiming, "tie in tier 1");
+
+    // Tier 3 needs the default to use the effect; LastMic is skipped when it no longer uses it or is gone.
+    std::vector<ListMic> noFx = list;
+    noFx[2].usesEffect = false;
+    Expect(OpenOn(F, noFx, {}, L"{M2}", L"", L"{M4}"), L"{M4}", kTierLastPicked, "default without the effect: last picked");
+    std::vector<ListMic> lastOff = list;
+    lastOff[4].usesEffect = false;
+    Expect(OpenOn(F, lastOff, {}, L"", L"", L"{M4}"), L"{M0}", kTierOther, "LastMic no longer uses the effect (flyout)");
+    Expect(OpenOn(S, lastOff, {}, L"", L"", L"{M4}"), L"", kTierOther, "LastMic no longer uses the effect (settings)");
+    lastOff = list;
+    lastOff[4].connected = false;
+    Expect(OpenOn(F, lastOff, {}, L"", L"", L"{M4}"), L"{M0}", kTierOther, "LastMic not connected (flyout)");
+    Expect(OpenOn(S, lastOff, {}, L"", L"", L"{M4}"), L"", kTierOther, "LastMic not connected (settings)");
+    Expect(OpenOn(F, list, {}, L"", L"", L"{GONE}"), L"{M0}", kTierOther, "LastMic not in the list");
+
+    // Tier 5: the flyout takes a usable microphone (communications default first, else list order); the
+    // settings window shows "Default (all microphones)".
+    std::vector<ListMic> firstOff = list;
+    firstOff[0].connected = false;
+    Expect(OpenOn(F, firstOff, {}, L"", L"", L""), L"{M1}", kTierOther, "tier 5 flyout: first usable");
+    Expect(OpenOn(F, firstOff, {}, L"", L"{M3}", L""), L"{M3}", kTierOther, "tier 5 flyout: communications default");
+    Expect(OpenOn(S, firstOff, {}, L"", L"{M3}", L""), L"", kTierOther, "tier 5 settings: Default (all microphones)");
+    std::vector<ListMic> none = {{L"{N0}", false, false}, {L"{N1}", true, false}};
+    Expect(OpenOn(F, none, {}, L"", L"", L"{N1}"), L"{N0}", kTierUnusable, "nothing usable: flyout takes the first");
+    Expect(OpenOn(S, none, {}, L"", L"", L"{N1}"), L"", kTierOther, "nothing usable: settings Default");
+    Expect(OpenOn(F, {}, all, L"{M1}", L"", L""), L"", kTierUnusable, "empty list (flyout)");
+    Expect(OpenOn(S, {}, all, L"{M1}", L"", L""), L"", kTierOther, "empty list (settings)");
+
+    // A GUID in one list only; GUIDs compare case-insensitively; the watcher's state wins over a stale list.
+    Expect(OpenOn(F, list, Status({{L"{X}", State::Bypassed}}), L"{M1}", L"", L""), L"{M1}", kTierDefault, "status-only GUID ignored");
+    Expect(OpenOn(F, list, Status({{L"{m3}", State::Working}}), L"{m1}", L"", L""), L"{M3}", kTierWorking, "case-insensitive status");
+    Expect(OpenOn(F, list, {}, L"{m2}", L"", L""), L"{M2}", kTierDefault, "case-insensitive default");
+    Expect(OpenOn(F, list, {}, L"", L"", L"{m4}"), L"{M4}", kTierLastPicked, "case-insensitive LastMic");
+    std::vector<ListMic> stale = list;
+    stale[3].connected = false;
+    Expect(OpenOn(F, stale, Status({{L"{M3}", State::Working}}), L"{M0}", L"", L""), L"{M3}", kTierWorking, "stale list: the live state wins");
+}
+
+static void TestLabels()
+{
+    std::printf("[12] picker labels\n");
+    struct Case { State s; bool connected, custom; const wchar_t* text; Badge badge; } const cases[] = {
+        {State::Idle, true, false, L"", Badge::None},
+        {State::Idle, false, false, L"not connected", Badge::NotConnected},
+        {State::Working, true, false, L"in use", Badge::InUse},
+        {State::EchoTiming, true, false, L"echo timing", Badge::EchoTiming},
+        {State::Bypassed, true, false, L"recorded without the effect", Badge::Bypassed},
+        {State::Idle, true, true, L"custom", Badge::None},
+        {State::Idle, false, true, L"custom \x00B7 not connected", Badge::NotConnected},
+        {State::Working, true, true, L"custom \x00B7 in use", Badge::InUse},
+        {State::Bypassed, true, true, L"custom \x00B7 recorded without the effect", Badge::Bypassed},
+    };
+    for (const Case& c : cases)
+    {
+        const PickerLabel l = Label(c.s, c.connected, c.custom);
+        EXPECT(l.text == c.text && l.badge == c.badge, "label for %s: '%ls'", Name(c.s), l.text.c_str());
+    }
+    const auto st = Status({{L"{AB}", State::EchoTiming}});
+    EXPECT(StateOf(st, L"{ab}") == State::EchoTiming && StateOf(st, L"{CD}") == State::Idle && StateOf(st, L"") == State::Idle, "StateOf");
+}
+
 int main()
 {
     TestWcag();
     TestGuardKnownPalettes();
     TestGuardGreys();
     TestGuardInvariants();
+    TestEchoAlert();
+    TestStateTable();
+    TestUnknown();
+    TestBlink();
+    TestTwoMics();
+    TestHoverText();
+    TestRanking();
+    TestLabels();
     if (g_failures == 0)
         std::printf("AppTests: %d checks, ALL PASSED\n", g_checks);
     else

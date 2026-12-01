@@ -112,8 +112,8 @@ add_dependencies(ApoHarness WebrtcVoiceApo)
 add_executable(ProcessorTests tests/ProcessorTests.cpp)
 target_link_libraries(ProcessorTests PRIVATE voice_core)
 
-# Offline tests of the settings app's pure logic (accent contrast guard). No window, no audio.
-add_executable(AppTests tests/AppTests.cpp app/Theme.cpp app/Theme.h)
+# Offline tests of the settings app's pure logic (accent contrast guard, microphone status). No window, no audio.
+add_executable(AppTests tests/AppTests.cpp app/Theme.cpp app/Theme.h app/MicStatus.cpp app/MicStatus.h)
 target_compile_definitions(AppTests PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(AppTests PRIVATE /W4 /permissive-)
 
