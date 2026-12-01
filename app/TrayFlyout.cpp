@@ -48,9 +48,9 @@ namespace
     // ---------------------------------------------------------------- tray icon (drawn at runtime)
 
     // Status dot (spec F2): none when idle, fixed blue while working, red for a problem (not the accent: a red or
-    // green accent must not look like an alert). The images are rebuilt on a theme or DPI change. IMG_GAP: the
-    // bars as with a dot, without it (the blink's off phase: only the dot blinks, the bars stay as they are).
-    enum IconImage { IMG_PLAIN, IMG_BLUE, IMG_RED, IMG_GAP, IMG_COUNT };
+    // green accent must not look like an alert). The images are rebuilt on a theme or DPI change. The dot is drawn
+    // over the whole bars, so the blink's off phase is the plain icon.
+    enum IconImage { IMG_PLAIN, IMG_BLUE, IMG_RED, IMG_COUNT };
     HICON g_icons[IMG_COUNT] = {};
     traystatus::View g_status;   // the watcher's last state, as the tray shows it
     bool g_blinkOn = true;       // blink phase: the red dot is shown
@@ -83,9 +83,8 @@ namespace
         }
         // Plain bars in the taskbar's text color (no tile: tray icons are monochrome on Windows 11).
         const uint32_t ink = TaskbarIsDark() ? 0xFFFFFF : 0x202020;
-        const glyph::Dot dot = glyph::DotAt(size);
-        glyph::Render(size, static_cast<uint32_t*>(bits), ink, 0, image == IMG_PLAIN ? nullptr : &dot);
-        if (image == IMG_BLUE || image == IMG_RED)   // the ring in the bars' colour keeps the dot visible on an accent taskbar
+        glyph::Render(size, static_cast<uint32_t*>(bits), ink);
+        if (image != IMG_PLAIN)   // the ring in the bars' colour keeps the dot visible on an accent taskbar
             glyph::StatusDot(size, static_cast<uint32_t*>(bits), Rgb(image == IMG_BLUE ? theme::kStatusBlue : theme::kStatusRed), ink);
         HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
         ICONINFO ii{TRUE, 0, 0, mask, color};
@@ -119,7 +118,7 @@ namespace
         {
         case micstatus::State::Working: return IMG_BLUE;
         case micstatus::State::EchoTiming: return IMG_RED;
-        case micstatus::State::Bypassed: return BlinkPhase() && !g_blinkOn ? IMG_GAP : IMG_RED;
+        case micstatus::State::Bypassed: return BlinkPhase() && !g_blinkOn ? IMG_PLAIN : IMG_RED;
         default: return IMG_PLAIN;
         }
     }
@@ -149,7 +148,7 @@ namespace
         KillTimer(g_flyout, kIconRetryTimer);
         if (traylog::TestLog() && image != g_shownImage)
         {
-            static const wchar_t* const names[IMG_COUNT] = {L"plain", L"blue", L"red", L"red, dot off"};
+            static const wchar_t* const names[IMG_COUNT] = {L"plain", L"blue", L"red"};
             traylog::Write(L"[test] icon %s%s", names[image], BlinkPhase() ? L" (blinking)" : L"");
         }
         g_shownImage = image;
