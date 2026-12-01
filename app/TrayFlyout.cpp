@@ -56,6 +56,7 @@ namespace
     bool g_blinkOn = true;       // blink phase: the red dot is shown
     int g_shownImage = -1;       // what the tray shows now (-1: nothing yet)
     std::wstring g_shownTip;
+    bool g_iconAdded = false;    // the last AddTrayIcon worked (ShowStatus retries a failed update only then)
 
     // The taskbar follows the Windows mode (SystemUsesLightTheme), which can differ from the app mode.
     bool TaskbarIsDark() { return ui::CurrentTheme(ui::Mode::Windows).dark; }
@@ -142,7 +143,10 @@ namespace
         }
         if (!Shell_NotifyIconW(NIM_MODIFY, &nid))
         {
-            SetTimer(g_flyout, kIconRetryTimer, 1000, nullptr);
+            // No icon yet: AddTrayIcon retries and shows the current state when it works; a retry here would
+            // never end if it gives up (final review 2026-12-01).
+            if (g_iconAdded)
+                SetTimer(g_flyout, kIconRetryTimer, 1000, nullptr);
             return;
         }
         KillTimer(g_flyout, kIconRetryTimer);
@@ -216,7 +220,8 @@ namespace
         g_shownImage = image;
         g_shownTip = g_status.hoverText;
         // A timed-out NIM_ADD can still have added the icon: then NIM_MODIFY succeeds.
-        if (!Shell_NotifyIconW(NIM_ADD, &g_nid) && !Shell_NotifyIconW(NIM_MODIFY, &g_nid))
+        g_iconAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) || Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        if (!g_iconAdded)
         {
             if (++g_addTries <= 150)
                 SetTimer(g_flyout, kAddIconTimer, 2000, nullptr);

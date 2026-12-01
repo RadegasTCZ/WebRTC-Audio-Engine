@@ -49,8 +49,8 @@ The tray icon shows it. A **blue dot** means a microphone is being recorded thro
 dot** means an app is recording a microphone that has WebRTC Audio Engine selected, but the effect is not
 processing it: the app uses raw mode (or exclusive mode), or the effect is not running. It blinks for a minute or
 until you open the flyout, then stays red while the recording lasts (steady from the start when Windows'
-"Animation effects" is off). The flyout then opens on that microphone, with "Recorded without the effect" on every
-row. A steady red dot without the flyout warning is an echo-timing problem, shown on the echo cancellation row.
+"Animation effects" is off). The flyout then opens on that microphone with its row dots blinking red; pointing at a
+row says "Recorded without the effect". A steady red dot without the flyout warning is an echo-timing problem, shown on the echo cancellation row.
 
 If every app shows the red warning, the effect itself is not running: collect the logs (`scripts\Collect-Log.ps1`,
 see [Install for development](#install-for-development-admin-powershell) for where they are) and report it.
@@ -117,7 +117,8 @@ cmake --build ..\build --config Release
 The effect logs to audiodg's own temp folder, `C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp\WebrtcAudioEngine`
 (admins only), as `engine-<start time>.log` segments: a new one per audio session, per day and per 1 MB. It keeps
 the newest 10, none older than 14 days; uninstalling removes them. The tray app logs to
-`%TEMP%\WebrtcAudioEngine-Tray\tray.log` of the signed-in user (rolled to `tray.old.log` at 256 KB).
+`%TEMP%\WebrtcAudioEngine-Tray\tray.log` of the signed-in user (rolled to `tray.old.log` at 256 KB); uninstalling
+leaves it.
 
 Installing the driver installs the settings app too: Windows runs `WebrtcAudioEngineSettings.exe /install` from the
 package, which adds it to Program Files, the Start menu, sign-in (tray icon) and, when installed without the
