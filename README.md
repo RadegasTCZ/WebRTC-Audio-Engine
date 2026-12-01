@@ -45,8 +45,19 @@ own chip) still applies. Nothing in an effect can change that; it is the app's c
 - **Discord** bypasses Windows' input processing by default; switch that option off in its voice settings.
 - Most other apps (recorders, games' voice chat, apps that just use the default microphone) go through the effect.
 
-To check an app, start a call or recording in it and open the tray flyout: hollow rings next to the switches mean
-the effect is not processing that microphone right now, so the app is bypassing it (or uses another microphone).
+The tray icon shows it. A **blue dot** means a microphone is being recorded through the effect. A **blinking red
+dot** means an app is recording a microphone that has WebRTC Audio Engine selected, but the effect is not
+processing it: the app uses raw mode (or exclusive mode), or the effect is not running. It blinks for a minute or
+until you open the flyout, then stays red while the recording lasts (steady from the start when Windows'
+"Animation effects" is off). The flyout then opens on that microphone, with "Recorded without the effect" on every
+row. A steady red dot without the flyout warning is an echo-timing problem, shown on the echo cancellation row.
+
+If every app shows the red warning, the effect itself is not running: collect the logs (`scripts\Collect-Log.ps1`,
+see [Install for development](#install-for-development-admin-powershell) for where they are) and report it.
+
+Limits: Windows does not say which app records a microphone, or in which mode. If one app records a microphone in
+raw mode while another records the same microphone through the effect, the tray shows it as processed (blue). With
+more than 8 microphones in use at once, one without live meters is not checked.
 
 WebRTC Audio Engine is an independent project. It is not affiliated with or endorsed by Microsoft, Google, the WebRTC
 project or any other upstream author.
@@ -60,13 +71,14 @@ administrator can switch on a short diagnostic audio recording (`DiagDumpSeconds
 
 ## Layout
 - `src/` the effect (APO DLL loaded by audiodg) and the processing core
-- `app/` "WebRTC Audio Engine Settings": settings window + tray flyout (microphone picker, activity dots), sharing one drawing kit (`Ui.*`)
+- `app/` "WebRTC Audio Engine Settings": settings window + tray flyout (microphone picker, activity dots) and the
+  tray icon's status (session watcher, status model), sharing one drawing kit (`Ui.*`)
 - `installer/` the MSI (`Product.wxs`) and its custom action (`SetupActions.cpp`)
 - `tools/` build-time helpers (`MakeIcon`: generates the app icon from `app/Glyph.h`)
 - `package/` driver packages: `component` (the effect), `app` (the settings app as a software component) and
   `extension` (attaches both to the PC)
 - `scripts/` build, install and settings scripts
-- `tests/` offline tests (`ProcessorTests`, `ApoHarness`), live checks (`CaptureTest`: mic; `PathProbe`: speaker path
+- `tests/` offline tests (`ProcessorTests`, `AppTests`: the settings app's colour and status logic, `ApoHarness`), live checks (`CaptureTest`: mic; `PathProbe`: speaker path
   vs echo reference; `ClockProbe`: real device clock rates) and `AecDumpXcorr` (echo timing in a diagnostic recording)
 - `third_party/` SpeexDSP resampler and WebRTC build stubs; see `third_party/UPSTREAM.md`
 
@@ -88,7 +100,7 @@ Built and tested with:
 .\scripts\Fetch-Upstream.ps1                      # once: pinned WebRTC + Abseil + Chromium sources into ..\upstream (content-checked)
 cmake -S . -B ..\build -G "Visual Studio 18 2026" -A x64
 cmake --build ..\build --config Release
-..\build\Release\ProcessorTests.exe               # offline tests of the processing core
+.\scripts\Run-Tests.ps1                           # offline tests: ProcessorTests (processing core) + AppTests (settings app)
 ..\build\Release\ApoHarness.exe ..\build\Release\WebrtcVoiceApo.dll
 .\scripts\Check-CpuSafety.ps1                     # every AVX instruction is behind a CPU check (runs on any x64 CPU)
 ```
