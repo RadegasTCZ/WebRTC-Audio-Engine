@@ -11,6 +11,10 @@ namespace micstatus
     namespace
     {
         constexpr float kPlayingDbfs = -70.0f;   // below this the reference is silence: nothing playing
+        // The echo lines up when it lands at least this far after the reference: the engine's own floor
+        // (EchoTimingController::kFloorMs). Measurements beyond kEchoSaneMs are not taken as real.
+        constexpr float kEchoInPlaceMs = 8.0f;
+        constexpr float kEchoSaneMs = 500.0f;
         // The hover text shortens names down to this many characters before it drops lines. Windows names often
         // start alike ("Microphone (..."), so much shorter names would all look the same.
         constexpr size_t kMinName = 20;
@@ -48,6 +52,11 @@ namespace micstatus
         // No reference, or nothing playing (NaN fails the comparison too): the timing says nothing.
         if (!v.aecRunning || !(v.referenceDbfs >= kPlayingDbfs)) return EchoCause::None;
         if (v.timingCapped) return EchoCause::TooEarly;
+        // The engine's own measurement of where the echo lands settles what the backlog and the target only hint at:
+        // in place, the echo lines up however long the queue is (2026-12-01: a webcam whose delay creeps; the engine
+        // followed it and kept the echo at +57 ms while the queue grew from 40 to 64 ms, and the backlog rule raised a
+        // false alert). Not measured yet this stream (kNoEcho), or below the floor: the hints decide as before.
+        if (v.echoAfterRefMs >= kEchoInPlaceMs && v.echoAfterRefMs < kEchoSaneMs) return EchoCause::None;
         const float target = Sane(v.refTargetMs, 0.0f, 999.0f);
         // A negative backlog means "not available" (the engine publishes it while the reference is not
         // locked, e.g. right after the speakers stop); an old engine never sends one. With the target clamped

@@ -330,7 +330,7 @@ static const char* Name(State s)
 
 static void TestEchoAlert()
 {
-    std::printf("[5] EchoAlert: playing reference, target > 60, valid backlog > target + 20, capped; sentinel\n");
+    std::printf("[5] EchoAlert: playing reference, target > 60, valid backlog > target + 20, capped; sentinel; measured echo in place\n");
     EXPECT(!EchoAlert(Quiet()), "quiet values alert");
     telemetry::Values v = Quiet();
     v.refBacklogMs = 60;    EXPECT(!EchoAlert(v), "backlog = target + 20 is not above");
@@ -350,6 +350,19 @@ static void TestEchoAlert()
     v = Quiet(); v.timingCapped = 1; v.refBacklogMs = -1; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped alerts with the sentinel too");
     v.refTargetMs = 90; v.refBacklogMs = 200; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped is named first");
     v.timingCapped = 0; EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "a high backlog is named before a high target");
+
+    // The engine's own echo measurement settles it (2026-12-01: a webcam whose delay creeps, echo at +57 ms, queue 64 ms).
+    v = Alerting(64); v.echoAfterRefMs = 57;   EXPECT(!EchoAlert(v), "echo measured +57 ms: a long queue is no problem");
+    v = Quiet(); v.refTargetMs = 90; v.echoAfterRefMs = 20; EXPECT(!EchoAlert(v), "echo measured in place: a high target is no problem");
+    v = Alerting(64); v.echoAfterRefMs = 8;    EXPECT(!EchoAlert(v), "8 ms (the engine's floor) is in place");
+    v.echoAfterRefMs = 7.9f;                   EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "below the floor: the backlog rule decides");
+    v.echoAfterRefMs = -6;                     EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "echo before the reference: the backlog rule decides");
+    v.echoAfterRefMs = telemetry::Values::kNoEcho; EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "not measured yet: the backlog rule decides");
+    v.echoAfterRefMs = std::nanf("");          EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "NaN measurement");
+    v.echoAfterRefMs = 600;                    EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "an implausible measurement is not taken");
+    v.echoAfterRefMs = INFINITY;               EXPECT(EchoAlertCause(v) == EchoCause::Backlog, "an infinite measurement is not taken");
+    v = Quiet(); v.timingCapped = 1; v.echoAfterRefMs = 20; EXPECT(EchoAlertCause(v) == EchoCause::TooEarly, "capped alerts whatever the measurement");
+    v = Quiet(); v.echoAfterRefMs = 57; v.referenceDbfs = -80; v.refBacklogMs = 64; EXPECT(!EchoAlert(v), "nothing playing: still no alert");
 }
 
 static void TestStateTable()
