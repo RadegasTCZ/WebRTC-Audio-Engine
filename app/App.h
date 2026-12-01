@@ -32,6 +32,11 @@ namespace app
     };
     std::vector<Mic> FindMics();
     std::wstring DefaultMicGuid();  // Windows default recording device ("{...}"), or empty
+    std::wstring DefaultCommsMicGuid();   // Windows default communications recording device, or empty
+    // The microphone last picked in the flyout or the settings window (spec F3), HKCU\Software\WebrtcAudioEngine
+    // LastMic, or empty. SetLastMic also deletes the retired FlyoutMic value.
+    std::wstring LastMic();
+    void SetLastMic(const std::wstring& guid);
     // The one test for "this endpoint uses our effect pack" (its selected effect pack), shared by FindMics and
     // the session watcher. Any thread.
     bool UsesOurPack(::IPropertyStore* endpointProperties);

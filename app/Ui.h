@@ -56,18 +56,21 @@ namespace ui
 
     // Activity dot: lit = working, hold = waiting/holding (amber), off = switched off (filled grey),
     // idle = this microphone is not recording (hollow ring), alert = limiter cutting (red).
-    enum class Dot { Lit, Hold, Off, Idle, Alert };
+    enum class Dot { Lit, Hold, Off, Idle, Alert, None };   // None: nothing (the off phase of a blinking dot)
     void DrawDot(HDC dc, POINT center, Dot d, const Theme& t, UINT dpi);
 
     // Dark title bar + caption color matching the background (Windows 11), rounded corners.
     void ApplyWindowTheme(HWND hwnd, const Theme& t, bool roundCorners = true);
 
     // ---- drop-down list: a non-activating popup under `anchor` (screen coordinates) ----
+    // A small status dot before an item's detail (spec F4): blue = in use through the effect, red = a problem
+    // (its detail is then drawn in the text colour, not the subtle one).
+    enum class Mark { None, Blue, Red };
     struct ListItem
     {
         std::wstring text;
         std::wstring detail;   // small text on the right (e.g. "in use")
-        bool marked = false;   // draws a small dot before the detail
+        Mark mark = Mark::None;
     };
     // onPick(index) runs when an item is chosen; nothing happens on cancel. One list at a time. `mode`: the
     // owner's (a list opened from the tray flyout follows the Windows mode).

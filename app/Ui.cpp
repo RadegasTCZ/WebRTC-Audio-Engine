@@ -334,6 +334,7 @@ namespace ui
         case Dot::Alert: FillCircle(dc, c, rad, t.dotAlert); break;
         case Dot::Off: FillCircle(dc, c, rad, t.dotOff); break;
         case Dot::Idle: FillCircle(dc, c, rad, t.subtle, static_cast<float>(Px(1, dpi)) + 0.5f); break;
+        case Dot::None: break;
         }
     }
 
@@ -421,11 +422,14 @@ namespace ui
                     SIZE sz{};
                     GetTextExtentPoint32W(dc, it.detail.c_str(), static_cast<int>(it.detail.size()), &sz);
                     RECT dr{right - sz.cx, r.top, right, r.bottom};
-                    Text(dc, it.detail, dr, t.subtle, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    Text(dc, it.detail, dr, it.mark == Mark::Red ? t.text : t.subtle, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     right -= sz.cx + Px(6, dpi);
-                    if (it.marked)
+                    if (it.mark != Mark::None)
                     {
-                        FillCircle(dc, {right - Px(4, dpi), (r.top + r.bottom) / 2}, Px(3, dpi), t.dotLit);
+                        // Fixed status colours, not the accent; the fixed blue is only ~2.5:1 on a highlighted dark row.
+                        const bool lit = t.dark && (i == g_listHot || i == g_listSel);
+                        const COLORREF dot = it.mark == Mark::Red ? theme::kStatusRed : lit ? theme::kStatusBlueLight : theme::kStatusBlue;
+                        FillCircle(dc, {right - Px(4, dpi), (r.top + r.bottom) / 2}, Px(3, dpi), dot);
                         right -= Px(14, dpi);
                     }
                 }

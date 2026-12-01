@@ -5,7 +5,10 @@
 // (or tabbing to it) shows a small bubble with its live status from the audio effect's telemetry. Drawn with the shared kit (Ui.h); follows the light/dark theme.
 //
 // Dots: lit = working, amber = holding/waiting, filled grey = switched off, hollow ring = this
-// microphone is not recording, red = the limiter is catching peaks (on the automatic gain row).
+// microphone is not recording, red = the limiter is catching peaks (on the automatic gain row) or the echo
+// timing is off (echo row), all red and blinking = an app records this microphone past the effect.
+// The tray icon shows the worst state of all microphones (TrayStatus.h): a blue dot while recording through
+// the effect, red for a problem.
 #include "App.h"
 #include "Ui.h"
 #include <shellapi.h>
@@ -170,6 +173,8 @@ namespace
         g_status = traystatus::Get();
         UpdateBlink();
         ShowStatus(force);
+        if (g_flyout && IsWindowVisible(g_flyout))
+            InvalidateRect(g_flyout, nullptr, FALSE);   // the rows show the microphone's state too
     }
 
     // The theme (modes, accent, animations) or the DPI changed: redraw the icon, the flyout and the settings window.
@@ -226,18 +231,37 @@ namespace
         return -1;
     }
 
-    // Refreshes the list. The flyout opens on the Windows default microphone (toDefault); a pick in the
-    // flyout lasts only while it stays open. Fallbacks: one that is recording, else the first.
-    void RefreshMics(bool toDefault = false)
+    // Refreshes the list. The flyout opens (rank) on the microphone the ranking picks (spec F3: a problem first,
+    // then one in use, the Windows default, the last picked, any other); a pick in the flyout lasts only while it
+    // stays open. If the picked microphone has gone, the ranking picks again.
+    void RefreshMics(bool rank = false)
     {
         g_mics = app::FindMics();
-        if (!toDefault && MicIndex(g_micGuid) >= 0) return;
-        g_micGuid = app::DefaultMicGuid();
-        if (MicIndex(g_micGuid) >= 0) return;
-        telemetry::Device live[telemetry::kMaxSlots];
-        const int n = telemetry::ReadAll(live);
-        g_micGuid = n > 0 && MicIndex(live[0].device) >= 0 ? live[0].device : !g_mics.empty() ? g_mics[0].guid : L"";
+        if (!rank && MicIndex(g_micGuid) >= 0) return;
+        std::vector<micstatus::ListMic> list;
+        for (const app::Mic& m : g_mics)
+            list.push_back({m.guid, m.connected, m.connected});   // connected = active with the effect selected
+        g_micGuid = micstatus::OpenOn(micstatus::Window::Flyout, list, g_status.mics, app::DefaultMicGuid(), app::DefaultCommsMicGuid(),
+                                      app::LastMic())
+                        .guid;
     }
+
+    // ---------------------------------------------------------------- the flyout's microphone, as the watcher sees it
+
+    const micstatus::MicView* MicView()
+    {
+        for (const micstatus::MicView& m : g_status.mics)
+            if (!g_micGuid.empty() && _wcsicmp(m.guid.c_str(), g_micGuid.c_str()) == 0) return &m;
+        return nullptr;
+    }
+    micstatus::State MicState()
+    {
+        const micstatus::MicView* v = MicView();
+        return v ? v->state : micstatus::State::Idle;
+    }
+    // A bypass blinks the flyout's dots 500/500 ms (steady with "Animation effects" off).
+    bool BlinkShown() { return !ui::AnimationsEnabled() || GetTickCount64() / 500 % 2 == 0; }
+    constexpr wchar_t kBypassText[] = L"Recorded without the effect: an app is using raw mode, or the effect is not running";
 
     const wchar_t* MicName()
     {
@@ -257,7 +281,7 @@ namespace
     bool g_recording = false;
     telemetry::Values g_live{};
     bool g_speech = false;          // with ~300 ms hold, so the dots don't flicker on every syllable
-    ULONGLONG g_speechAt = 0, g_alertUntil = 0, g_syncAlertUntil = 0;
+    ULONGLONG g_speechAt = 0, g_alertUntil = 0;
     // Sound is playing but (almost) no echo is being removed, e.g. a headset: shown once it lasts a few seconds
     // (AEC3 needs a moment to converge), cleared as soon as it removes a clear amount again.
     bool g_noEcho = false;
@@ -282,15 +306,8 @@ namespace
         if (g_recording && Sane(g_live.speech, 0.0f, 1.0f) >= 0.5f) { g_speech = true; g_speechAt = now; }
         else if (now - g_speechAt > 300) g_speech = false;
         if (g_recording && Sane(g_live.limiterDb, 0.0f, 99.0f) > 1.0f) g_alertUntil = now + 300;
-        // Echo timing out of order (2026-11-28), held 2 s so a single meter does not flicker:
-        // - the target itself inflated (normal: 40 ms or less, + at most 20 ms of jitter bumps; the bug took it to 100),
-        // - the queue well above its target (a resync acts at +25 ms, so +20 ms is not normal),
-        // - an echo too early to line up.
-        const float target = Sane(g_live.refTargetMs, 0.0f, 999.0f);
-        if (g_recording && g_live.aecRunning &&
-            (target > 60.0f || (g_live.refBacklogMs >= 0.0f && Sane(g_live.refBacklogMs, 0.0f, 999.0f) > target + 20.0f) ||
-             g_live.timingCapped))   // a negative backlog = the reference is not flowing (2026-12-01)
-            g_syncAlertUntil = now + 2000;
+        // Echo timing out of order: decided by the status model (micstatus::EchoAlert, one rule for this row and
+        // the tray icon, held 2 s), read from the watcher's view in RowState.
 
         const bool playing = g_recording && g_live.aecRunning && g_live.referenceDbfs >= -70.0f;
         const float removed = Sane(g_live.echoRemovedDb, 0.0f, 99.0f);
@@ -341,6 +358,12 @@ namespace
     // The dot and the status line under a row's name.
     ui::Dot RowState(const Settings& s, int row, std::wstring& detail)
     {
+        // Recorded past the effect (spec F1): every row says so, switched-off rows too; the dots blink red.
+        if (MicState() == micstatus::State::Bypassed)
+        {
+            detail = kBypassText;
+            return BlinkShown() ? ui::Dot::Alert : ui::Dot::None;
+        }
         if (!RowOn(s, row)) { detail = L"Off"; return ui::Dot::Off; }
         if (!g_recording)
         {
@@ -353,21 +376,23 @@ namespace
         {
         case ROW_AEC:
             if (!g_live.aecRunning) { detail = L"No speaker reference for this recording"; return ui::Dot::Hold; }
-            if (!(g_live.referenceDbfs >= -70.0f)) { detail = L"Waiting: nothing playing"; return ui::Dot::Hold; }
-            if (GetTickCount64() < g_syncAlertUntil)
+            if (const micstatus::MicView* v = MicView(); v && v->state == micstatus::State::EchoTiming)
             {
-                // Red: what is wrong, in one short line.
-                if (g_live.timingCapped)
-                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 echo too early!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f));
-                else if (g_live.refBacklogMs >= 0.0f)
-                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 ref %.0f ms!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f),
-                                 Sane(g_live.refBacklogMs, 0.0f, 999.0f));
-                else   // raised by the target alone (> 60 ms) while the backlog is not available: no "ref 0 ms"
-                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 target %.0f ms!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f),
-                                 Sane(g_live.refTargetMs, 0.0f, 999.0f));
+                // Red, as the tray icon: what is wrong, in one short line, with the value that raised it (it stays
+                // red for 2 s after the condition ends, also when the sound stopped meanwhile).
+                const float removed = Sane(g_live.echoRemovedDb, 0.0f, 99.0f);
+                if (v->echoCause == micstatus::EchoCause::Backlog)
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 ref %.0f ms!", removed,
+                                 Sane(v->echoValues.refBacklogMs, 0.0f, 999.0f));
+                else if (v->echoCause == micstatus::EchoCause::Target)
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 target %.0f ms!", removed,
+                                 Sane(v->echoValues.refTargetMs, 0.0f, 999.0f));
+                else
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 echo too early!", removed);
                 detail = buf;
                 return ui::Dot::Alert;
             }
+            if (!(g_live.referenceDbfs >= -70.0f)) { detail = L"Waiting: nothing playing"; return ui::Dot::Hold; }
             if (g_noEcho) { detail = L"Sound playing \x00B7 no echo picked up"; return ui::Dot::Lit; }
             // Our own measurement of where the echo sits after the reference (the room AEC3 has). Not AEC3's
             // delay figure: that one moves in 4 ms steps and sticks, so it says little.
@@ -503,14 +528,16 @@ namespace
             std::wstring detail;
             RowState(s, tip, detail);
             SelectObject(dc, note);
-            RECT m{0, 0, 0, 0};
-            DrawTextW(dc, detail.c_str(), -1, &m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             const RECT r = RowRect(tip);
-            RECT b{r.left + S(18), r.bottom - S(6), 0, r.bottom - S(6) + S(24)};
-            b.right = std::min<LONG>(b.left + m.right + S(20), client.right - S(6));
+            // Wraps onto more lines when it does not fit (the bypass text is long).
+            const LONG left = r.left + S(18), maxText = client.right - S(6) - left - S(18);
+            RECT m{0, 0, maxText, 0};
+            DrawTextW(dc, detail.c_str(), -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            RECT b{left, r.bottom - S(6), left + m.right + S(20), r.bottom - S(6) + std::max<LONG>(S(24), m.bottom + S(10))};
             ui::FillRound(dc, b, S(6), t.control);
             ui::FillRound(dc, b, S(6), t.line, 1.0f);
-            ui::Text(dc, detail, {b.left + S(10), b.top, b.right - S(8), b.bottom}, t.text);
+            ui::Text(dc, detail, {b.left + S(10), b.top + (b.bottom - b.top - m.bottom) / 2, b.right - S(8), b.bottom}, t.text,
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
         }
 
         SelectObject(dc, of);
@@ -550,6 +577,7 @@ namespace
     {
         if (i < 0 || i >= static_cast<int>(g_mics.size())) return;
         g_micGuid = g_mics[static_cast<size_t>(i)].guid;
+        app::SetLastMic(g_micGuid);   // the ranking's "last picked" (spec F3)
         ReloadSettings();
         g_speech = g_noEcho = false;
         g_lowEchoSince = 0;
@@ -561,14 +589,16 @@ namespace
     {
         RefreshMics();
         if (g_mics.empty()) return;
-        telemetry::Device live[telemetry::kMaxSlots];
-        const int n = telemetry::ReadAll(live);
+        // Each microphone's state from the watcher (spec F4): "recorded without the effect" / "echo timing" (red),
+        // "in use" (blue), "not connected", nothing when idle.
         std::vector<ui::ListItem> items;
         for (const app::Mic& m : g_mics)
         {
-            bool inUse = false;
-            for (int k = 0; k < n; ++k) inUse |= _wcsicmp(live[k].device, m.guid.c_str()) == 0;
-            items.push_back({m.name, inUse ? L"in use" : !m.connected ? L"not connected" : L"", inUse});
+            const micstatus::PickerLabel l = micstatus::Label(micstatus::StateOf(g_status.mics, m.guid), m.connected, false);
+            const ui::Mark mark = l.badge == micstatus::Badge::InUse ? ui::Mark::Blue
+                                  : l.badge == micstatus::Badge::Bypassed || l.badge == micstatus::Badge::EchoTiming ? ui::Mark::Red
+                                                                                                                       : ui::Mark::None;
+            items.push_back({m.name, l.text, mark});
         }
         RECT r = MicRect();
         MapWindowPoints(g_flyout, nullptr, reinterpret_cast<POINT*>(&r), 2);
@@ -588,7 +618,9 @@ namespace
         traystatus::FlyoutOpened();   // the user looked: a running bypass stops blinking (steady red)
         traystatus::Poke();           // and the microphones are read again now
         StatusChanged();
-        RefreshMics(true);
+        RefreshMics(true);         // hidden -> visible: open on the ranking (spec F3)
+        if (traylog::TestLog())
+            traylog::Write(L"[test] flyout opens on %s (%s)", MicName(), micstatus::StateText(MicState())[0] ? micstatus::StateText(MicState()) : L"idle");
         ReloadSettings();
         ReadLive();
         g_focus = F_MIC;
