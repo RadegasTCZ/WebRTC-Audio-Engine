@@ -90,18 +90,20 @@ static bool AllFinite(const std::vector<float>& s)
 static void TestBacklogValidity()
 {
     std::printf("reference sync: backlog only while the reference flows (2026-12-01)\n");
-    // The speakers stop and start again: stops of 0.15, 1 and 3 s and two 0.3 s notification sounds, with
-    // the writes at four different positions inside a block. When the speakers stopped, the estimate kept
-    // counting for up to 100 ms after the last write and a resync stored a made-up backlog (~target +
-    // 20-30 ms) that stayed until the next settle; the tray's echo row turned red when sound resumed.
-    // Now: every block whose backlog is marked valid sits within 10 ms of the target, and the tray's rule
-    // (backlog > target + 20 ms on a 100 ms meter) never fires.
+    // When the speakers stopped, the estimate kept counting for up to 100 ms after the last write and a resync
+    // stored a made-up backlog (target + 20-35 ms) that stayed until the next settle; the tray's echo row
+    // turned red when sound resumed. A valid backlog must never sit more than 10 ms ABOVE the target (below it
+    // is honest after short stops: the queue really is shorter), and the tray's rule (backlog > target + 20 ms)
+    // must never fire, at any meter phase (checked on every block).
+    int badValid = 0, alerts = 0, validAfterResume = 0;
+    uint64_t stopResyncs = 0;
+    float worst = 0.0f;
+    // a) Long stops (0.15, 1, 3 s) and two 0.3 s notification sounds (shorter than the 0.5 s settle: they never
+    //    give a valid block, as intended), writes at four positions inside a block.
     auto playing = [](int b) {
-        return !((b >= 1000 && b < 1015) || (b >= 2000 && b < 2100) || (b >= 3000 && b < 3300) ||
+        return !((b >= 1003 && b < 1018) || (b >= 2007 && b < 2107) || (b >= 3001 && b < 3301) ||
                  (b >= 4000 && b < 4200) || (b >= 4230 && b < 4500) || (b >= 4530 && b < 4800));
     };
-    int badValid = 0, alerts = 0, lockedOff = 0, validAfterResume = 0;
-    float worst = 0.0f;
     for (int offset : {0, 120, 240, 360})
     {
         ReferenceRing ring;
@@ -112,23 +114,80 @@ static void TestBacklogValidity()
         {
             const int64_t now = static_cast<int64_t>(b + 1) * 480;
             if (playing(b)) ring.Write(chunk.data(), 480, now - offset);
+            const uint64_t resyncs = sync->Resyncs();
             sync->Pull(ring, out.data(), 480, now, 48000);
+            if (!playing(b)) stopResyncs += sync->Resyncs() - resyncs;   // the made-up backlog's own resyncs
             const float off = sync->BacklogSamples() - static_cast<float>(sync->TargetSamples());
-            if (sync->Locked() && std::fabs(off) > 480.0f) ++lockedOff;   // what a "running" gate would publish
             if (sync->BacklogValid())
             {
-                worst = std::max(worst, std::fabs(off));
-                if (std::fabs(off) > 480.0f) ++badValid;
+                worst = std::max(worst, off);
+                if (off > 480.0f) ++badValid;
+                if (off > 960.0f) ++alerts;
                 if (b >= 4860) ++validAfterResume;   // the last resume settles 0.5 s after 48 s
             }
-            if (b % 10 == 9 && sync->BacklogValid() && off > 960.0f) ++alerts;
         }
     }
-    std::printf("    valid backlog at most %.1f ms off the target; %d block(s) running with a made-up backlog (now not published)\n",
-                worst / 48.0, lockedOff);
-    EXPECT(badValid == 0, "%d valid block(s) more than 10 ms off the target", badValid);
-    EXPECT(alerts == 0, "%d echo-row alert(s) from the backlog", alerts);
+    // b) Short stops of 1-12 blocks, with and without a reference shift (lower target, wider band below it):
+    //    a packet arriving after the 4th dry block, inside the band, used to publish the made-up value
+    //    (review 2026-12-01: gaps of target/10 ms + 2 blocks).
+    for (int shift : {0, 7 * 48, 14 * 48})
+        for (int stop = 1; stop <= 12; ++stop)
+            for (int offset = 0; offset < 480; offset += 20)
+            {
+                ReferenceRing ring;
+                ring.Init(48000);
+                auto sync = std::make_unique<ReferenceSync>();
+                sync->SetInitialShift(shift);
+                std::vector<float> chunk(480, 0.1f), out(480);
+                for (int b = 0; b < 1700; ++b)
+                {
+                    const int64_t now = static_cast<int64_t>(b + 1) * 480;
+                    if (b < 1000 || b >= 1000 + stop) ring.Write(chunk.data(), 480, now - offset);
+                    sync->Pull(ring, out.data(), 480, now, 48000);
+                    const float off = sync->BacklogSamples() - static_cast<float>(sync->TargetSamples());
+                    if (sync->BacklogValid())
+                    {
+                        worst = std::max(worst, off);
+                        if (off > 480.0f) ++badValid;
+                        if (off > 960.0f) ++alerts;
+                    }
+                }
+            }
+    std::printf("    valid backlog at most %+.1f ms above the target; %llu resync(s) at stops (the made-up values, not published)\n",
+                worst / 48.0, static_cast<unsigned long long>(stopResyncs));
+    EXPECT(stopResyncs > 0, "the stops no longer reach the made-up backlog: the test lost its scenario");
+    EXPECT(badValid == 0, "%d valid block(s) more than 10 ms above the target", badValid);
+    EXPECT(alerts == 0, "%d block(s) that would raise the echo-row alert", alerts);
     EXPECT(validAfterResume > 4 * 1000, "only %d valid block(s) after the last resume", validAfterResume);
+}
+
+static void TestMeterSentinel()
+{
+    std::printf("meters: backlog \"not available\" while the speakers are idle (2026-12-01)\n");
+    Settings s{};
+    ReferenceRing ring;
+    ring.Init(48000);
+    auto vp = std::make_unique<VoiceProcessor>();
+    vp->SetReference(&ring);
+    vp->Prepare(kCh, 48000, s);
+    std::vector<float> mic(static_cast<size_t>(480) * kCh, 0.0f), y(mic.size()), ref(480, 0.05f);
+    int validPlaying = 0, idleTicks = 0, idleSentinel = 0;
+    for (int b = 0; b < 600; ++b)   // 3 s playing, then 3 s idle speakers
+    {
+        const int64_t now = static_cast<int64_t>(b + 1) * 480;
+        const bool playing = b < 300;
+        if (playing) ring.Write(ref.data(), 480, now);
+        vp->SetClock(now, 48000);
+        vp->Process(mic.data(), y.data(), 480, s);
+        VoiceProcessor::Meters m;
+        if (vp->TakeMeters(m))
+        {
+            if (playing && b > 150 && m.refBacklog >= 0.0f) ++validPlaying;
+            if (b >= 320) { ++idleTicks; idleSentinel += m.refBacklog == VoiceProcessor::Meters::kNoBacklog; }
+        }
+    }
+    EXPECT(validPlaying > 0, "no valid backlog while the reference flows");
+    EXPECT(idleTicks > 0 && idleSentinel == idleTicks, "%d of %d idle meter(s) not \"not available\"", idleTicks - idleSentinel, idleTicks);
 }
 
 static void TestSlotClaim()
@@ -1094,6 +1153,7 @@ int main()
     }
 
     TestBacklogValidity();
+    TestMeterSentinel();
     TestSlotClaim();
 
     {

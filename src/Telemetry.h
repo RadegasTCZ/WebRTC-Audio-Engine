@@ -67,9 +67,10 @@ namespace telemetry
 
     // Writer side (audio effect). Claim is non-RT; Publish is RT-safe.
     Slot* ClaimSlot(const wchar_t* endpointId, const wchar_t* friendlyName, const wchar_t* deviceGuid) noexcept;
-    // The slot choice of ClaimSlot on a given section at time `now` (ms): the key's own slot, else a free
-    // one, else the longest-unused stale one; nullptr if none. Exposed for the tests.
-    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now) noexcept;
+    // ClaimSlot on a given section at time `now` (ms): the key's own slot, else a free one, else the
+    // longest-unused stale one; nullptr if none. name/device (nullptr: left as they are) are written before the
+    // slot counts as fresh. Exposed for the tests.
+    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now, const wchar_t* name = nullptr, const wchar_t* device = nullptr) noexcept;
     LONG64 KeyOf(const wchar_t* endpointId) noexcept;           // the slot key for an endpoint id
     bool Owns(const Slot* slot, LONG64 key) noexcept;           // the slot still belongs to that endpoint
     void Publish(Slot* slot, LONG64 key, const Values& values) noexcept;

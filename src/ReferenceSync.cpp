@@ -266,9 +266,17 @@ bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTick
         else if (backlog > m_target + kResyncSamples)
         {
             // A burst or a capture stall: drop straight back to the target instead of slewing for minutes.
-            const size_t drop = std::min(ring.Available(), static_cast<size_t>(backlog - m_target));
+            const size_t excess = static_cast<size_t>(backlog - m_target);
+            const size_t drop = std::min(ring.Available(), excess);
             ring.Drop(drop);
-            m_fillEma = backlog - static_cast<double>(drop);
+            // Only a real burst sets the meter value. When less is queued than the excess, the backlog was mostly
+            // extrapolated: the speakers just stopped and the estimate kept counting after their last write. That
+            // value is made up (target + 20-35 ms) and, if one packet arrived before the next settle, used to be
+            // published as valid (2026-12-01). m_fillEma feeds only the meters, never a decision here.
+            // Such a stop still counts 1-2 resyncs in the log's resync timeline (not changed: drop < excess is the
+            // same condition, if it ever matters).
+            if (drop == excess)
+                m_fillEma = backlog - static_cast<double>(drop);
             ++m_resyncs;
         }
         else if (backlog < m_target - kResyncSamples)

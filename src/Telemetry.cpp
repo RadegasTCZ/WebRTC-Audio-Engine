@@ -61,38 +61,58 @@ namespace telemetry
         Section* s = OpenSection();
         if (!s)
             return nullptr;
-        Slot* slot = ClaimSlotIn(*s, KeyOf(endpointId), GetTickCount64());
-        if (slot)
-        {
-            wcsncpy_s(slot->name, friendlyName ? friendlyName : L"Microphone", _TRUNCATE);
-            wcsncpy_s(slot->device, deviceGuid ? deviceGuid : L"", _TRUNCATE);
-        }
-        return slot;  // nullptr: more than kMaxSlots active devices, no meters for this one
+        // nullptr: more than kMaxSlots active devices, no meters for this one
+        return ClaimSlotIn(*s, KeyOf(endpointId), GetTickCount64(), friendlyName ? friendlyName : L"Microphone",
+                           deviceGuid ? deviceGuid : L"");
     }
 
-    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now) noexcept
+    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now, const wchar_t* name, const wchar_t* device) noexcept
     {
         // Stale = not updated for kSlotStaleMs. A tick newer than `now` (its owner published meanwhile) is fresh.
         auto stale = [&](const Slot& slot) { const uint64_t t = slot.tickMs; return now > t && now - t > kSlotStaleMs; };
+        auto setNames = [&](Slot& slot) {
+            if (name) wcsncpy_s(slot.name, name, _TRUNCATE);
+            if (device) wcsncpy_s(slot.device, device, _TRUNCATE);
+        };
+        // A slot that changes owner: odd seq while the names and values change (readers skip it), so the tray
+        // never sees the new owner's tick with the previous owner's name or meters (2026-12-01 review).
         auto take = [&](Slot& slot) {
+            const uint32_t even = slot.seq & ~1u;   // never inherit a half-finished update
+            slot.seq = even + 1;
+            setNames(slot);
+            slot.values = Values{};
             slot.tickMs = now;  // fresh: not stale for another device until it stops publishing
-            slot.seq &= ~1u;    // never inherit a half-finished update
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&slot.seq), static_cast<LONG>(even + 2));   // full barrier
             return &slot;
         };
-        for (Slot& slot : s.slots)  // same device already has a slot (another stream of it)
-            if (slot.key == key) return &slot;
+        auto own = [&](Slot& slot) {   // another stream of the same device, or this stream locking again
+            setNames(slot);
+            slot.tickMs = now;  // not stale while it starts (its first meters come 100 ms later)
+            return &slot;
+        };
+        for (Slot& slot : s.slots)
+            if (slot.key == key) return own(slot);
         // A free slot first, only then a stale one (2026-12-01): taking the first stale slot in index order
         // could take the slot of a microphone that is merely paused while free slots were left, and that
         // microphone then had no meters after it resumed (a false "recorded without the effect" in the tray).
+        // A lost compare-exchange may have been won by another stream of the same device: then share its slot.
+        // Left open (rare, older than 2026-12-01): two devices racing for the same stale slot in the few
+        // instructions between one's compare-exchange and its tick write.
         for (Slot& slot : s.slots)
-            if (slot.key == 0 && InterlockedCompareExchange64(&slot.key, key, 0) == 0)
-                return take(slot);
+            if (slot.key == 0)
+            {
+                if (InterlockedCompareExchange64(&slot.key, key, 0) == 0) return take(slot);
+                if (slot.key == key) return own(slot);
+            }
         for (int attempt = 0; attempt < kMaxSlots; ++attempt)   // the longest unused stale slot
         {
             Slot* oldest = nullptr;
             for (Slot& slot : s.slots)
+            {
+                if (slot.key == key) return own(slot);
                 if (slot.key != 0 && stale(slot) && (!oldest || slot.tickMs < oldest->tickMs))
                     oldest = &slot;
+            }
             if (!oldest)
                 return nullptr;
             const LONG64 old = oldest->key;
