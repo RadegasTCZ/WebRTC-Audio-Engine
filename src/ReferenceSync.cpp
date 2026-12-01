@@ -63,6 +63,7 @@ void ReferenceSync::Reset() noexcept
     m_settleSum = 0.0;
     m_target = kStartCap;
     m_fillEma = 0.0;
+    m_backlogValid = false;
     m_ratePpb.store(0);
     m_ratioPpm = 0.0;
     m_resyncs = m_dry = 0;
@@ -72,6 +73,7 @@ void ReferenceSync::Reset() noexcept
     m_lastPullTicks = 0;
     m_settledTarget = kStartCap;
     m_refilling = false;
+    m_refillTo = 0.0;
     m_captureGaps = 0;
     m_peakChunk = 0;
     m_floor = 0;
@@ -108,6 +110,7 @@ void ReferenceSync::Restart(ReferenceRing& ring) noexcept
     m_settleBlocks = 0;
     m_settleSum = 0.0;
     m_refilling = false;
+    m_refillTo = 0.0;
     // Relearn the write size from consecutive reads of this run only (2026-11-28: a value learnt across a
     // capture pause was kept forever and lifted the next target to 100 ms).
     m_lastStampW = 0;
@@ -125,6 +128,7 @@ bool ReferenceSync::Fill(ReferenceRing& ring, size_t upTo) noexcept
 
 bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTicks, int64_t freq) noexcept
 {
+    m_backlogValid = false;   // set again only at the end of a block that delivered reference while running
     auto silence = [&] {
         std::fill(out, out + n, 0.0f);
         ++m_dry;
@@ -219,17 +223,24 @@ bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTick
     }
     else if (m_refilling)
     {
-        if (backlog >= m_target || stalled)
+        // A fill after a settle or a resync goes up to the target. A fill after a give-back goes up by the
+        // amount given back only (m_refillTo), wherever the backlog sat inside the band.
+        const bool giveBack = m_refillTo > 0.0;
+        const double goal = giveBack ? m_refillTo : static_cast<double>(m_target);
+        if (backlog >= goal || stalled)
         {
-            // The reference comes in whole packets, so the fill overshoots: trim back to the exact target, so
-            // every re-settle puts the echo at the same place (it used to stop up to 5 ms short).
+            // The reference comes in whole packets, so the fill overshoots: trim back to the exact goal, so
+            // every re-settle puts the echo at the same place (it used to stop up to 5 ms short) and a
+            // give-back moves the reference by exactly its amount.
             m_refilling = false;
-            if (!stalled && backlog > m_target)
-                ring.Drop(static_cast<size_t>(backlog - m_target));
-            m_fillEma = m_target;
+            m_refillTo = 0.0;
+            if (!stalled && backlog > goal)
+                ring.Drop(static_cast<size_t>(backlog - goal));
+            if (!giveBack)
+                m_fillEma = m_target;   // (a give-back moved the meter value along when it was asked)
         }
         else
-            return silence();   // still filling up to the target (consume nothing)
+            return silence();   // still filling up to the goal (consume nothing)
     }
     else if (!stalled)
     {
@@ -250,12 +261,40 @@ bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTick
             m_shiftApplied += moved;
             if (moved > 0) m_shifts.fetch_add(1, std::memory_order_relaxed);
         }
+        else if (want < 0 && m_shiftApplied > 0)
+        {
+            // Give shift back: the target rises and the queue fills up by the same amount (one or two silent
+            // reference blocks, then AEC3 re-aligns once). The controller raises the mic delay by that amount.
+            // The fill goes up by `back` from where the backlog is now, NOT up to the new target: inside the
+            // band the backlog may sit well below the target (the packet saw, a slide not learnt yet, a
+            // dry-block bump of the target), and a fill to the target added all of that to the move. The
+            // controller planned for `back` only, so the echo landed that much short of the margin and the
+            // same shift was taken again 7 s later (full review 2026-12-01: 3.0 ms asked, 6.4 ms moved).
+            // Target, settled target and the meter value all rise by `back`, so they stay where they were
+            // against the real backlog.
+            const int back = std::min(-want, m_shiftApplied);
+            m_target += back;
+            m_settledTarget += back;
+            m_fillEma += back;
+            m_shiftApplied -= back;
+            m_refilling = true;
+            m_refillTo = backlog + back;
+            m_shifts.fetch_add(1, std::memory_order_relaxed);
+        }
         else if (backlog > m_target + kResyncSamples)
         {
             // A burst or a capture stall: drop straight back to the target instead of slewing for minutes.
-            const size_t drop = std::min(ring.Available(), static_cast<size_t>(backlog - m_target));
+            const size_t excess = static_cast<size_t>(backlog - m_target);
+            const size_t drop = std::min(ring.Available(), excess);
             ring.Drop(drop);
-            m_fillEma = backlog - static_cast<double>(drop);
+            // Only a real burst sets the meter value. When less is queued than the excess, the backlog was mostly
+            // extrapolated: the speakers just stopped and the estimate kept counting after their last write. That
+            // value is made up (target + 20-35 ms) and, if one packet arrived before the next settle, used to be
+            // published as valid (2026-12-01). m_fillEma feeds only the meters, never a decision here.
+            // Such a stop still counts 1-2 resyncs in the log's resync timeline (not changed: drop < excess is the
+            // same condition, if it ever matters).
+            if (drop == excess)
+                m_fillEma = backlog - static_cast<double>(drop);
             ++m_resyncs;
         }
         else if (backlog < m_target - kResyncSamples)
@@ -316,5 +355,6 @@ bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTick
         out[i] = acc;
         m_pos += ratio;
     }
+    m_backlogValid = m_state == State::Running;
     return true;
 }

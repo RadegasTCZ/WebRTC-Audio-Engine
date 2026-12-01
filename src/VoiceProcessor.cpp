@@ -337,21 +337,27 @@ VoiceProcessor::EchoTimingEvent VoiceProcessor::EchoTimingTick() noexcept
     ev.result = m_estimator->Estimate(m_t8mic.data(), m_t8ref.data());
 
     // Echo slide -> reference rate. Points only from clean spans: not while the delay controller settles,
-    // and start over after any jump of the reference (resync / dry block) or of the delay.
-    const uint64_t guard = m_sync.Resyncs() + m_sync.DryBlocks() + m_sync.Shifts();
+    // and start over after an unplanned jump of the reference (resync / dry block).
+    // The points are the echo's place with both of our own corrections taken out: the mic delay and the
+    // reference shift applied so far. So neither a mic delay change nor a reference move disturbs them, and
+    // a move no longer starts the estimate over (full review 2026-12-01: once the mic delay was used up, a
+    // slide of 40 ppm or more moved the reference 1 ms at a time, sooner than the estimator's 20 s, so the
+    // slide was never learnt and the reference slack was eaten up). A give-back still starts over: its
+    // refill is made of dry blocks.
+    const uint64_t guard = m_sync.Resyncs() + m_sync.DryBlocks();
     if (guard != m_driftGuard) { m_drift.Clear(); m_driftGuard = guard; }
     if (ev.result.valid && !m_timing.Settling())
         m_drift.Add(static_cast<double>(m_probe->Written()) / EchoTimingProbe::kRate,
-                    ev.result.offsetMs - static_cast<float>(m_timing.Delay()) / 48.0f);
+                    ev.result.offsetMs - static_cast<float>(m_timing.Delay() + m_sync.ShiftSamples()) / 48.0f);
 
-    ev.decision = m_timing.OnResult(ev.result, m_sync.SlackSamples());
-    if (ev.decision.refShiftSamples > 0)
+    ev.decision = m_timing.OnResult(ev.result, m_sync.SlackSamples(), m_sync.RequestedShiftSamples());
+    if (ev.decision.refShiftSamples != 0)
         m_sync.RequestShift(ev.decision.refShiftSamples);
+    // No clearing of the slide points here: they have the mic delay and the reference shift taken out (see
+    // above). Clearing on every change kept a fast slide from ever being learnt: the timing stepped every
+    // 20 s or sooner and the estimator never collected its 20 s.
     if (ev.decision.change)
-    {
         m_micDelayTarget.store(ev.decision.delaySamples, std::memory_order_relaxed);
-        m_drift.Clear();
-    }
     if (++m_driftTicks >= 10)   // every 10 s
     {
         m_driftTicks = 0;
@@ -748,7 +754,7 @@ void VoiceProcessor::ProcessBlock() noexcept
         m_meters.agcGainDb = m_settings.agcEnabled ? m_agc->LastGainDb() : 0.0f;
         m_meters.limiterDb = m_settings.limiterEnabled ? m_limPeakDb : 0.0f;
         m_meters.speech = m_speechSum / 10.0f;
-        m_meters.refBacklog = m_sync.BacklogSamples();
+        m_meters.refBacklog = m_aec && m_refRing && m_sync.BacklogValid() ? m_sync.BacklogSamples() : Meters::kNoBacklog;
         m_meters.refTarget = m_sync.TargetSamples();
         m_meters.refPpm = static_cast<float>(m_sync.RatioPpm());
         m_meters.refResyncs = m_sync.Resyncs();

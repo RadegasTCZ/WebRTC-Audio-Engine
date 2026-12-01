@@ -129,6 +129,7 @@ private:
     int16_t m_queueAvgSteps[kDelaySteps] = {}, m_queueMinSteps[kDelaySteps] = {};
     int32_t m_queueTrimSteps[kDelaySteps] = {}, m_queueUnderSteps[kDelaySteps] = {};
     int m_queueCount = 0, m_queueMeters = 0, m_queueMinAcc = 0;
+    int m_queueValidMeters = 0;   // meter ticks with a valid backlog this 10 s (none: INT16_MIN, logged as ".")
     double m_queueAvgAcc = 0, m_ppmAcc = 0;   // per 10 s: reference backlog (samples), sync ppm (x10 in steps)
     int m_lastTarget = 0;
     uint64_t m_lastTrimmed = 0, m_lastUnderruns = 0;
@@ -151,8 +152,9 @@ private:
     // Touched only by the timer callback; read after StopTimingTimer.
     int m_timingMeasured = 0, m_timingValid = 0, m_timingOutOfRange = 0, m_timingChanges = 0;
     bool m_timingAgreedLogged = false;
-    std::atomic<bool> m_timingCapped{false};   // the last agreed timing was out of reach (not remembered); timer writes, RT reads
+    std::atomic<bool> m_timingCapped{false};   // the last agreed timing was out of reach: the echo ends below kFloorMs (not remembered); timer writes, RT reads
     EchoTimingResult m_timingLast{};
+    std::atomic<float> m_echoSeenMs{telemetry::Values::kNoEcho};   // last clear measurement; timer writes, RT reads
     std::atomic<int> m_latencyLogged{0};  // GetLatency calls logged this stream (any thread)
     HNSTIME m_latencyLastLogged = -1;
 

@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RadegasTCZ
 #include "Ui.h"
+#include "Theme.h"
 #include <dwmapi.h>
 #include <windowsx.h>
+#include <roapi.h>
+#include <wrl/client.h>
+#include <wrl/wrappers/corewrappers.h>
+#include <windows.ui.viewmanagement.h>
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 
 #ifndef DWMWA_CAPTION_COLOR
 #define DWMWA_CAPTION_COLOR 35
@@ -13,25 +19,107 @@
 
 namespace ui
 {
-    bool IsDark()
+    namespace
     {
-        DWORD v = 1, size = sizeof(v);
-        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
-                     RRF_RT_REG_DWORD, nullptr, &v, &size);
-        return v == 0;
+        // What the colours depend on, read by RefreshTheme (not per paint: the values come from different
+        // writers and may be read only outside the settings broadcasts).
+        struct Snapshot
+        {
+            bool windowsDark = true, appDark = true, animations = true;
+            theme::AccentPalette palette = theme::kDefaultBlue;
+            bool operator==(const Snapshot& o) const
+            {
+                const auto& a = palette;
+                const auto& b = o.palette;
+                return windowsDark == o.windowsDark && appDark == o.appDark && animations == o.animations && a.accent == b.accent &&
+                       a.light1 == b.light1 && a.light2 == b.light2 && a.light3 == b.light3 && a.dark1 == b.dark1 &&
+                       a.dark2 == b.dark2 && a.dark3 == b.dark3;
+            }
+        };
+        Snapshot g_snap;
+        bool g_snapRead = false, g_paletteRead = false;
+
+        // A missing value counts as dark for the Windows mode (the taskbar, as before 2026-12-01) and light for apps.
+        bool DarkSetting(const wchar_t* value, bool missingDark)
+        {
+            DWORD v = missingDark ? 0 : 1, size = sizeof(v);
+            RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", value, RRF_RT_REG_DWORD,
+                         nullptr, &v, &size);
+            return v == 0;
+        }
+
+        // The accent and its shades as Windows' own controls get them (2026-12-01). The app used
+        // DwmGetColorizationColor: the window-frame colour, i.e. the accent scaled by DWM's colorization
+        // intensity (on the test laptop #0A213A for the accent #2475D1, nearly invisible on the dark card).
+        bool ReadPalette(theme::AccentPalette& p)
+        {
+            using namespace ABI::Windows::UI::ViewManagement;
+            Microsoft::WRL::ComPtr<IInspectable> insp;
+            if (FAILED(RoActivateInstance(Microsoft::WRL::Wrappers::HStringReference(RuntimeClass_Windows_UI_ViewManagement_UISettings).Get(),
+                                          &insp)))
+                return false;
+            Microsoft::WRL::ComPtr<IUISettings3> s;
+            if (FAILED(insp.As(&s)))
+                return false;
+            COLORREF* const shades[] = {&p.dark3, &p.dark2, &p.dark1, &p.accent, &p.light1, &p.light2, &p.light3};
+            for (int i = 0; i < 7; ++i)   // UIColorType_AccentDark3 .. AccentLight3 are consecutive
+            {
+                ABI::Windows::UI::Color c{};
+                if (FAILED(s->GetColorValue(static_cast<UIColorType>(UIColorType_AccentDark3 + i), &c)))
+                    return false;
+                *shades[i] = RGB(c.R, c.G, c.B);
+            }
+            return true;
+        }
     }
 
-    Theme CurrentTheme()
+    bool RefreshTheme()
     {
-        DWORD color = 0;
-        BOOL opaque = FALSE;
-        COLORREF accent = RGB(0, 120, 212);
-        if (SUCCEEDED(DwmGetColorizationColor(&color, &opaque)))
-            accent = RGB((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+        Snapshot s = g_snap;
+        s.windowsDark = DarkSetting(L"SystemUsesLightTheme", true);
+        s.appDark = DarkSetting(L"AppsUseLightTheme", false);
+        BOOL anim = TRUE;
+        s.animations = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0) || anim != FALSE;
+        // A failed read keeps the last good palette (a passing failure must not flash the default blue);
+        // the default blue only until the first successful read.
+        theme::AccentPalette p{};
+        if (ReadPalette(p))
+        {
+            s.palette = p;
+            g_paletteRead = true;
+        }
+        else if (!g_paletteRead)
+            s.palette = theme::kDefaultBlue;
+        const bool changed = !g_snapRead || !(s == g_snap);
+        g_snap = s;
+        g_snapRead = true;
+        return changed;
+    }
+
+    bool AnimationsEnabled()
+    {
+        if (!g_snapRead) RefreshTheme();
+        return g_snap.animations;
+    }
+
+    std::wstring ThemeSummary()
+    {
+        if (!g_snapRead) RefreshTheme();
+        const Theme w = CurrentTheme(Mode::Windows), a = CurrentTheme(Mode::App);
+        const COLORREF base = g_snap.palette.accent;
+        wchar_t s[220];
+        swprintf_s(s, L"Windows %s, apps %s, accent #%02X%02X%02X%s, switch #%02X%02X%02X (flyout) #%02X%02X%02X (window), animations %s",
+                   w.dark ? L"dark" : L"light", a.dark ? L"dark" : L"light", GetRValue(base), GetGValue(base), GetBValue(base),
+                   g_paletteRead ? L"" : L" (default, not read)", GetRValue(w.accent), GetGValue(w.accent), GetBValue(w.accent),
+                   GetRValue(a.accent), GetGValue(a.accent), GetBValue(a.accent), g_snap.animations ? L"on" : L"off");
+        return s;
+    }
+
+    Theme CurrentTheme(Mode mode)
+    {
+        if (!g_snapRead) RefreshTheme();
         Theme t{};
-        t.dark = IsDark();
-        t.accent = accent;
-        t.onAccent = RGB(255, 255, 255);
+        t.dark = mode == Mode::Windows ? g_snap.windowsDark : g_snap.appDark;
         t.dotHold = RGB(255, 185, 0);   // amber
         t.dotAlert = RGB(232, 72, 85);  // red
         if (t.dark)
@@ -46,6 +134,12 @@ namespace ui
             t.line = RGB(225, 225, 225); t.text = RGB(26, 26, 26); t.subtle = RGB(96, 96, 96); t.disabled = RGB(160, 160, 160);
             t.track = RGB(160, 160, 160); t.dotLit = RGB(32, 32, 32); t.dotOff = RGB(190, 190, 190);
         }
+        // Readable accent shades for these surfaces (Theme.h: >= 3:1 for fills, 4.5:1 for links). The list pill
+        // also sits on the hovered row, which is the closer one to the accent in both modes: check that one.
+        const theme::Surfaces on{t.bg, t.card, t.controlHover};
+        t.accent = theme::SwitchAccent(g_snap.palette, t.dark, on);
+        t.onAccent = theme::OnAccent(t.accent);
+        t.link = theme::LinkAccent(g_snap.palette, t.dark, on);
         return t;
     }
 
@@ -199,7 +293,10 @@ namespace ui
                 FillRect(dc, &sep, b);
                 DeleteObject(b);
             }
-            Text(dc, labels[static_cast<size_t>(i)], seg, !enabled ? t.disabled : on ? t.onAccent : t.text,
+            // A read-only row still shows its choice: the selected label in the normal text colour (the grey fill
+            // already says "not editable"); in t.disabled it was the fill's own grey in the light theme (release
+            // review 2026-12-01).
+            Text(dc, labels[static_cast<size_t>(i)], seg, !enabled ? (on ? t.text : t.disabled) : on ? t.onAccent : t.text,
                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SelectObject(dc, old);
@@ -241,6 +338,7 @@ namespace ui
         case Dot::Alert: FillCircle(dc, c, rad, t.dotAlert); break;
         case Dot::Off: FillCircle(dc, c, rad, t.dotOff); break;
         case Dot::Idle: FillCircle(dc, c, rad, t.subtle, static_cast<float>(Px(1, dpi)) + 0.5f); break;
+        case Dot::None: break;
         }
     }
 
@@ -265,6 +363,7 @@ namespace ui
         HWND g_list = nullptr, g_listOwner = nullptr;
         std::vector<ListItem> g_items;
         int g_listSel = -1, g_listHot = -1;
+        Mode g_listMode = Mode::App;
         std::function<void(int)> g_onPick;
         constexpr int kItemH = 36, kListPad = 4;
 
@@ -302,7 +401,7 @@ namespace ui
             HDC dc = CreateCompatibleDC(wdc);
             HBITMAP bmp = CreateCompatibleBitmap(wdc, c.right, c.bottom);
             auto oldBmp = SelectObject(dc, bmp);
-            const Theme t = CurrentTheme();
+            const Theme t = CurrentTheme(g_listMode);
             const UINT dpi = ListDpi();
             HBRUSH bg = CreateSolidBrush(t.card);
             FillRect(dc, &c, bg);
@@ -327,11 +426,14 @@ namespace ui
                     SIZE sz{};
                     GetTextExtentPoint32W(dc, it.detail.c_str(), static_cast<int>(it.detail.size()), &sz);
                     RECT dr{right - sz.cx, r.top, right, r.bottom};
-                    Text(dc, it.detail, dr, t.subtle, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    Text(dc, it.detail, dr, it.mark == Mark::Red ? t.text : t.subtle, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     right -= sz.cx + Px(6, dpi);
-                    if (it.marked)
+                    if (it.mark != Mark::None)
                     {
-                        FillCircle(dc, {right - Px(4, dpi), (r.top + r.bottom) / 2}, Px(3, dpi), t.dotLit);
+                        // Fixed status colours, not the accent; the fixed blue is only ~2.5:1 on a highlighted dark row.
+                        const bool lit = t.dark && (i == g_listHot || i == g_listSel);
+                        const COLORREF dot = it.mark == Mark::Red ? theme::kStatusRed : lit ? theme::kStatusBlueLight : theme::kStatusBlue;
+                        FillCircle(dc, {right - Px(4, dpi), (r.top + r.bottom) / 2}, Px(3, dpi), dot);
                         right -= Px(14, dpi);
                     }
                 }
@@ -390,7 +492,8 @@ namespace ui
         }
     }
 
-    void ShowList(HWND owner, const RECT& anchor, const std::vector<ListItem>& items, int selected, std::function<void(int)> onPick)
+    void ShowList(HWND owner, const RECT& anchor, const std::vector<ListItem>& items, int selected, std::function<void(int)> onPick,
+                  Mode mode)
     {
         CloseList();
         static bool registered = false;
@@ -405,6 +508,7 @@ namespace ui
             registered = RegisterClassExW(&wc) != 0;
         }
         g_listOwner = owner;
+        g_listMode = mode;
         g_items = items;
         g_listSel = selected;
         g_listHot = -1;
@@ -420,7 +524,7 @@ namespace ui
         g_list = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"WebrtcAudioEngineList", L"", WS_POPUP,
                                  anchor.left, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!g_list) return;
-        ApplyWindowTheme(g_list, CurrentTheme());
+        ApplyWindowTheme(g_list, CurrentTheme(mode));
         ShowWindow(g_list, SW_SHOWNOACTIVATE);
         SetCapture(g_list);
     }

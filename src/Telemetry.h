@@ -11,10 +11,14 @@
 // real-time path; slots are claimed on non-real-time threads.
 namespace telemetry
 {
-    inline constexpr wchar_t kSectionName[] = L"Global\\WebrtcAudioEngineTelemetry5";   // 5: echo timing fields (a new name: an old tray never maps the new layout)
-    inline constexpr uint32_t kVersion = 5;
+    inline constexpr wchar_t kSectionName[] = L"Global\\WebrtcAudioEngineTelemetry6";   // 6: measured echo position (a new name: an old tray never maps the new layout)
+    inline constexpr uint32_t kVersion = 6;
     inline constexpr int kMaxSlots = 8;
     inline constexpr uint64_t kSlotStaleMs = 5000;  // a slot not updated for this long may be reused
+    // A claim sets the slot's tick this far back (2026-12-01 review): older than any reader's maxAge (1500 ms), so
+    // a stream that only started, or the meters an earlier stream left, never look current; still 3 s before
+    // the slot counts as stale. The first Publish (about 100 ms into the stream) makes it current.
+    inline constexpr uint64_t kClaimAgeMs = 2000;
 
     struct Values
     {
@@ -31,9 +35,15 @@ namespace telemetry
         int32_t aecDelayMs = -1;      // AEC3's own echo delay estimate; -1 = no AEC3
         float micDelayMs = 0;         // our mic delay (inside the fixed latency)
         float refShiftMs = 0;         // how far the reference was moved earlier
-        float refBacklogMs = 0;       // echo reference backlog (smoothed)
+        float refBacklogMs = kNoBacklog;   // echo reference backlog (smoothed); kNoBacklog = not flowing (2026-12-01)
         float refTargetMs = 0;        // the backlog it aims for
-        uint32_t timingCapped = 0;    // 1 = the echo came too early to line up (beyond mic delay + reference slack)
+        uint32_t timingCapped = 0;    // 1 = the echo came too early to line up (ends below 8 ms even with the full mic delay and reference slack)
+        // Version 6 (2026-11-28)
+        float echoAfterRefMs = kNoEcho;   // our own measurement: the echo this long after the reference, as AEC3 gets it
+        static constexpr float kNoEcho = -1000.0f;   // not measured yet this stream
+        // Any negative backlog means "not available". Same layout and version: an older tray clamps it to 0,
+        // a newer tray reading an older effect simply never sees it.
+        static constexpr float kNoBacklog = -1.0f;
     };
 
     struct Slot
@@ -61,6 +71,10 @@ namespace telemetry
 
     // Writer side (audio effect). Claim is non-RT; Publish is RT-safe.
     Slot* ClaimSlot(const wchar_t* endpointId, const wchar_t* friendlyName, const wchar_t* deviceGuid) noexcept;
+    // ClaimSlot on a given section at time `now` (ms): the key's own slot, else a free one, else the
+    // longest-unused stale one; nullptr if none. name/device (nullptr: left as they are) are written before the
+    // slot counts as fresh. Exposed for the tests.
+    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now, const wchar_t* name = nullptr, const wchar_t* device = nullptr) noexcept;
     LONG64 KeyOf(const wchar_t* endpointId) noexcept;           // the slot key for an endpoint id
     bool Owns(const Slot* slot, LONG64 key) noexcept;           // the slot still belongs to that endpoint
     void Publish(Slot* slot, LONG64 key, const Values& values) noexcept;

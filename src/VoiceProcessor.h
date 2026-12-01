@@ -30,7 +30,7 @@ namespace webrtc { class AudioBuffer; class EchoControl; class NoiseSuppressor; 
 //   the real-time thread swaps them in at a block boundary.
 // - Other sample rates are resampled to 48 kHz and back (SpeexDSP) with constant latency.
 // - Automatic echo timing (streams with a reference): if the echo reaches the mic too early for AEC3,
-//   every input channel is delayed (0..20 ms, crossfaded) in front of the whole chain. EchoTimingTick()
+//   every input channel is delayed (0..25 ms, crossfaded) in front of the whole chain. EchoTimingTick()
 //   measures and decides on a non-RT thread; see EchoTiming.h.
 // - FIXED LATENCY of 50 ms (design choice): chain (25 ms) + mic delay + output padding always add
 //   up to kTotalLatency. A mic delay change moves the padding exactly when the shifted audio reaches the end
@@ -119,7 +119,8 @@ public:
         float echoRemovedDb = 0, agcGainDb = 0, limiterDb = 0;
         float speech = 0;  // mean speech probability (AGC2 voice detector, runs even when AGC is off)
         int aecDelayMs = -1;  // AEC3's own estimate of the echo delay (reference -> microphone); -1 = no AEC3
-        float refBacklog = 0;    // echo reference backlog (samples, smoothed) held by ReferenceSync
+        static constexpr float kNoBacklog = -1.0f;   // the reference is not flowing (ReferenceSync::BacklogValid)
+        float refBacklog = kNoBacklog;   // echo reference backlog (samples, smoothed) held by ReferenceSync
         int refTarget = 0;       // the backlog it holds
         float refPpm = 0;        // its rate correction
         uint64_t refResyncs = 0; // jumps back to the target since the stream started

@@ -53,6 +53,11 @@ public:
     }
     double RatePpm() const noexcept { return static_cast<double>(m_ratePpb.load(std::memory_order_relaxed)) / 1000.0; }
     float BacklogSamples() const noexcept { return static_cast<float>(m_fillEma); }
+    // The backlog above means something only while the reference really flows: the last Pull delivered
+    // reference and the sync is running (2026-12-01). When the speakers stop, the estimate keeps counting
+    // time after the last write for up to 100 ms, and a resync in that window stores a made-up value
+    // (~target + 20-30 ms) that then stays until the next settle; it showed as a red echo row.
+    bool BacklogValid() const noexcept { return m_backlogValid; }
     int TargetSamples() const noexcept { return m_target; }
     bool Locked() const noexcept { return m_state == State::Running; }
     uint64_t Resyncs() const noexcept { return m_resyncs; }
@@ -63,7 +68,14 @@ public:
     // shortened instead of (or before) delaying the microphone: the controller asks for a total shift and the
     // real-time side trims the queue in one step, never below the jitter floor. The shift survives re-settles.
     void SetInitialShift(int samples) noexcept { m_shiftReq.store(std::max(0, samples), std::memory_order_relaxed); }   // after Reset
-    void RequestShift(int extraSamples) noexcept { m_shiftReq.fetch_add(std::max(0, extraSamples), std::memory_order_relaxed); }
+    // + = move the reference earlier, - = give some of the shift back (the backlog is refilled by that amount).
+    void RequestShift(int deltaSamples) noexcept
+    {
+        int cur = m_shiftReq.load(std::memory_order_relaxed);
+        while (!m_shiftReq.compare_exchange_weak(cur, std::max(0, cur + deltaSamples), std::memory_order_relaxed))
+        {
+        }
+    }
     int RequestedShiftSamples() const noexcept { return m_shiftReq.load(std::memory_order_relaxed); }
     int ShiftSamples() const noexcept { return m_shiftPub.load(std::memory_order_relaxed); }   // applied
     int SlackSamples() const noexcept { return m_slackPub.load(std::memory_order_relaxed); }   // how much more it can move now
@@ -87,6 +99,7 @@ private:
     double m_settleSum = 0.0;
     int m_target = kStartCap;
     double m_fillEma = 0.0;
+    bool m_backlogValid = false;   // see BacklogValid()
     std::atomic<int64_t> m_ratePpb{0};   // rate correction (from the echo slide), parts per billion
     double m_ratioPpm = 0.0;
     std::atomic<uint64_t> m_resyncs{0}, m_dry{0};  // RT writes, the timer thread reads
@@ -96,6 +109,7 @@ private:
     int64_t m_lastPullTicks = 0;
     int m_settledTarget = kStartCap;   // the target set at the last settle (dry bumps are limited from it)
     bool m_refilling = false;  // below the target: output silence until it is reached
+    double m_refillTo = 0.0;   // > 0: this fill follows a give-back and ends at this backlog instead of the target
     std::atomic<uint64_t> m_captureGaps{0};
     std::atomic<int> m_peakChunk{0};
     int m_floor = 0;           // smallest safe target (write chunk + block + look-ahead + 5 ms), set at settle

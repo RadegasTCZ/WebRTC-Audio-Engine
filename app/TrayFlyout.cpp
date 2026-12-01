@@ -5,7 +5,10 @@
 // (or tabbing to it) shows a small bubble with its live status from the audio effect's telemetry. Drawn with the shared kit (Ui.h); follows the light/dark theme.
 //
 // Dots: lit = working, amber = holding/waiting, filled grey = switched off, hollow ring = this
-// microphone is not recording, red = the limiter is catching peaks (on the automatic gain row).
+// microphone is not recording, red = the limiter is catching peaks (on the automatic gain row) or the echo
+// timing is off (echo row), all red and blinking = an app records this microphone past the effect.
+// The tray icon shows the worst state of all microphones (TrayStatus.h): a blue dot while recording through
+// the effect, red for a problem.
 #include "App.h"
 #include "Ui.h"
 #include <shellapi.h>
@@ -17,34 +20,50 @@
 #include "../src/Settings.h"
 #include "../src/Telemetry.h"
 #include "Glyph.h"
+#include "Theme.h"
+#include "TrayLog.h"
+#include "TrayStatus.h"
+#include "version.h"
 
 namespace
 {
     constexpr UINT WM_TRAY = WM_APP + 1;
+    constexpr UINT WM_STATUS = WM_APP + 2;   // the watcher: something the tray shows changed (traystatus::Get)
     constexpr UINT kTrayId = 1;
     constexpr UINT_PTR kMeterTimer = 1, kTipTimer = 2, kAddIconTimer = 3;
+    // Theme changes (2026-12-01): the settings broadcasts only (re)start kThemeTimer; when it fires everything is
+    // read again, and once more 1.5 s later (kThemeRecheck) for late writers such as the wallpaper accent.
+    constexpr UINT_PTR kThemeTimer = 4, kThemeRecheck = 5;
+    constexpr UINT_PTR kBlinkTimer = 6;   // the red dot blinks 500/500 ms while a bypass is in its blink phase
+    constexpr UINT_PTR kIconRetryTimer = 7;   // a refused icon update is tried again (else it could stay red)
     constexpr UINT kTipDelayMs = 400;
     enum MenuCmd : UINT { CMD_OPEN = 1, CMD_EXIT };
 
     HINSTANCE g_inst = nullptr;
     HWND g_flyout = nullptr;
-    HICON g_icon = nullptr;
     NOTIFYICONDATAW g_nid{};
     UINT g_taskbarCreated = 0;
     ULONGLONG g_hiddenAt = 0;  // a click on the tray icon right after the flyout lost focus should not reopen it
 
     // ---------------------------------------------------------------- tray icon (drawn at runtime)
 
-    // The taskbar follows the Windows mode (SystemUsesLightTheme), which can differ from the app mode.
-    bool TaskbarIsDark()
-    {
-        DWORD v = 0, size = sizeof(v);
-        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
-                     RRF_RT_REG_DWORD, nullptr, &v, &size);
-        return v == 0;
-    }
+    // Status dot (spec F2): none when idle, fixed blue while working, red for a problem (not the accent: a red or
+    // green accent must not look like an alert). The images are rebuilt on a theme or DPI change. The dot is drawn
+    // over the whole bars, so the blink's off phase is the plain icon.
+    enum IconImage { IMG_PLAIN, IMG_BLUE, IMG_RED, IMG_COUNT };
+    HICON g_icons[IMG_COUNT] = {};
+    traystatus::View g_status;   // the watcher's last state, as the tray shows it
+    bool g_blinkOn = true;       // blink phase: the red dot is shown
+    int g_shownImage = -1;       // what the tray shows now (-1: nothing yet)
+    std::wstring g_shownTip;
+    bool g_iconAdded = false;    // the last AddTrayIcon worked (ShowStatus retries a failed update only then)
 
-    HICON MakeIcon(int size)
+    // The taskbar follows the Windows mode (SystemUsesLightTheme), which can differ from the app mode.
+    bool TaskbarIsDark() { return ui::CurrentTheme(ui::Mode::Windows).dark; }
+
+    uint32_t Rgb(COLORREF c) { return (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c); }
+
+    HICON MakeIcon(int size, IconImage image)
     {
         BITMAPV5HEADER bi{};
         bi.bV5Size = sizeof(bi);
@@ -64,7 +83,11 @@ namespace
             return nullptr;  // no icon this time (out of GDI resources); the tray keeps working
         }
         // Plain bars in the taskbar's text color (no tile: tray icons are monochrome on Windows 11).
-        glyph::Render(size, static_cast<uint32_t*>(bits), TaskbarIsDark() ? 0xFFFFFF : 0x202020);
+        const uint32_t ink = TaskbarIsDark() ? 0xFFFFFF : 0x202020;
+        glyph::Render(size, static_cast<uint32_t*>(bits), ink);
+        if (image != IMG_PLAIN)   // the ring in the bars' colour keeps the dot visible on an accent taskbar
+            glyph::StatusDot(size, static_cast<uint32_t*>(bits), Rgb(image == IMG_BLUE ? theme::kStatusBlue : theme::kStatusRed), ink);
+        glyph::ToStraightAlpha(static_cast<uint32_t*>(bits), static_cast<size_t>(size) * size);
         HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
         ICONINFO ii{TRUE, 0, 0, mask, color};
         HICON icon = CreateIconIndirect(&ii);
@@ -73,14 +96,111 @@ namespace
         return icon;
     }
 
-    // Redraws the icon image for the current theme / DPI. Keeps the old image if drawing fails.
-    void UpdateIconImage()
+    // Redraws the icon images for the current theme / DPI. Keeps an old image if drawing fails.
+    void UpdateIconImages()
     {
-        if (HICON icon = MakeIcon(GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem())))
+        const int size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        for (int i = 0; i < IMG_COUNT; ++i)
+            if (HICON icon = MakeIcon(size, static_cast<IconImage>(i)))
+            {
+                if (g_icons[i]) DestroyIcon(g_icons[i]);
+                g_icons[i] = icon;
+            }
+    }
+
+    // A bypass blinks while in its blink phase (first 60 s, until the flyout opens) and "Animation effects" is on.
+    bool BlinkPhase()
+    {
+        return g_status.icon == micstatus::State::Bypassed && ui::AnimationsEnabled() && GetTickCount64() < g_status.blinkUntilMs;
+    }
+
+    IconImage WantedImage()
+    {
+        switch (g_status.icon)
         {
-            if (g_icon) DestroyIcon(g_icon);
-            g_icon = icon;
+        case micstatus::State::Working: return IMG_BLUE;
+        case micstatus::State::EchoTiming: return IMG_RED;
+        case micstatus::State::Bypassed: return BlinkPhase() && !g_blinkOn ? IMG_PLAIN : IMG_RED;
+        default: return IMG_PLAIN;
         }
+    }
+
+    // Shows the wanted image and hover text; NIM_MODIFY only when either changed (force: the images were redrawn).
+    // Every update carries the hover text with NIF_SHOWTIP: with NOTIFYICON_VERSION_4 an update without it may
+    // switch the standard tooltip off. A refused update is tried again after 1 s.
+    void ShowStatus(bool force = false)
+    {
+        const IconImage image = WantedImage();
+        const bool imageChanged = force || image != g_shownImage, tipChanged = g_status.hoverText != g_shownTip;
+        if (!imageChanged && !tipChanged)
+            return;
+        NOTIFYICONDATAW nid = g_nid;
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        wcsncpy_s(nid.szTip, g_status.hoverText.c_str(), _TRUNCATE);
+        if (imageChanged)
+        {
+            nid.uFlags |= NIF_ICON;
+            nid.hIcon = g_icons[image];
+        }
+        if (!Shell_NotifyIconW(NIM_MODIFY, &nid))
+        {
+            // No icon yet: AddTrayIcon retries and shows the current state when it works; a retry here would
+            // never end if it gives up (final review 2026-12-01).
+            if (g_iconAdded)
+                SetTimer(g_flyout, kIconRetryTimer, 1000, nullptr);
+            return;
+        }
+        KillTimer(g_flyout, kIconRetryTimer);
+        if (traylog::TestLog() && image != g_shownImage)
+        {
+            static const wchar_t* const names[IMG_COUNT] = {L"plain", L"blue", L"red"};
+            traylog::Write(L"[test] icon %s%s", names[image], BlinkPhase() ? L" (blinking)" : L"");
+        }
+        g_shownImage = image;
+        g_shownTip = g_status.hoverText;
+    }
+
+    // Starts or stops the blink timer for the current state. A blink starts with the dot shown.
+    bool g_blinking = false;
+    void UpdateBlink()
+    {
+        const bool blink = BlinkPhase();
+        if (blink && !g_blinking)
+            SetTimer(g_flyout, kBlinkTimer, 500, nullptr);
+        else if (!blink && g_blinking)
+            KillTimer(g_flyout, kBlinkTimer);
+        if (blink != g_blinking)
+            g_blinkOn = true;
+        g_blinking = blink;
+    }
+
+    // A new state from the watcher (or the flyout opened): show it, start or stop blinking.
+    void StatusChanged(bool force = false)
+    {
+        g_status = traystatus::Get();
+        if (g_flyout && IsWindowVisible(g_flyout) && g_status.blinkUntilMs > GetTickCount64())
+        {
+            traystatus::FlyoutOpened();   // a bypass that starts while the flyout is open: it is seen, no blink
+            g_status = traystatus::Get();
+        }
+        UpdateBlink();
+        ShowStatus(force);
+        if (g_flyout && IsWindowVisible(g_flyout))
+            InvalidateRect(g_flyout, nullptr, FALSE);   // the rows show the microphone's state too
+    }
+
+    // The theme (modes, accent, animations) or the DPI changed: redraw the icon, the flyout and the settings window.
+    // logTheme: the colours changed (a DPI change alone writes no "Theme:" line).
+    void ThemeChanged(bool logTheme = true)
+    {
+        UpdateIconImages();
+        StatusChanged(true);   // new images; "Animation effects" may have changed: blink or not
+        ui::CloseList();   // it would keep the old colours
+        ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme(ui::Mode::Windows));
+        InvalidateRect(g_flyout, nullptr, FALSE);
+        app::ThemeChanged();
+        if (logTheme)
+            traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
     }
 
     // Adds the tray icon. At sign-in Explorer may be too busy and NIM_ADD times out without a later
@@ -88,16 +208,21 @@ namespace
     int g_addTries = 0;
     void AddTrayIcon()
     {
-        UpdateIconImage();
+        UpdateIconImages();
+        // With the current state (spec F2): after an Explorer restart the icon comes back as it was.
+        const IconImage image = WantedImage();
         g_nid = {sizeof(g_nid)};
         g_nid.hWnd = g_flyout;
         g_nid.uID = kTrayId;
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         g_nid.uCallbackMessage = WM_TRAY;
-        g_nid.hIcon = g_icon;
-        wcscpy_s(g_nid.szTip, L"WebRTC Audio Engine");
+        g_nid.hIcon = g_icons[image];
+        wcsncpy_s(g_nid.szTip, g_status.hoverText.c_str(), _TRUNCATE);
+        g_shownImage = image;
+        g_shownTip = g_status.hoverText;
         // A timed-out NIM_ADD can still have added the icon: then NIM_MODIFY succeeds.
-        if (!Shell_NotifyIconW(NIM_ADD, &g_nid) && !Shell_NotifyIconW(NIM_MODIFY, &g_nid))
+        g_iconAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) || Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        if (!g_iconAdded)
         {
             if (++g_addTries <= 150)
                 SetTimer(g_flyout, kAddIconTimer, 2000, nullptr);
@@ -121,18 +246,37 @@ namespace
         return -1;
     }
 
-    // Refreshes the list. The flyout opens on the Windows default microphone (toDefault); a pick in the
-    // flyout lasts only while it stays open. Fallbacks: one that is recording, else the first.
-    void RefreshMics(bool toDefault = false)
+    // Refreshes the list. The flyout opens (rank) on the microphone the ranking picks (spec F3: a problem first,
+    // then one in use, the Windows default, the last picked, any other); a pick in the flyout lasts only while it
+    // stays open. If the picked microphone has gone, the ranking picks again.
+    void RefreshMics(bool rank = false)
     {
         g_mics = app::FindMics();
-        if (!toDefault && MicIndex(g_micGuid) >= 0) return;
-        g_micGuid = app::DefaultMicGuid();
-        if (MicIndex(g_micGuid) >= 0) return;
-        telemetry::Device live[telemetry::kMaxSlots];
-        const int n = telemetry::ReadAll(live);
-        g_micGuid = n > 0 && MicIndex(live[0].device) >= 0 ? live[0].device : !g_mics.empty() ? g_mics[0].guid : L"";
+        if (!rank && MicIndex(g_micGuid) >= 0) return;
+        std::vector<micstatus::ListMic> list;
+        for (const app::Mic& m : g_mics)
+            list.push_back({m.guid, m.connected, m.connected});   // connected = active with the effect selected
+        g_micGuid = micstatus::OpenOn(micstatus::Window::Flyout, list, g_status.mics, app::DefaultMicGuid(), app::DefaultCommsMicGuid(),
+                                      app::LastMic())
+                        .guid;
     }
+
+    // ---------------------------------------------------------------- the flyout's microphone, as the watcher sees it
+
+    const micstatus::MicView* MicView()
+    {
+        for (const micstatus::MicView& m : g_status.mics)
+            if (!g_micGuid.empty() && _wcsicmp(m.guid.c_str(), g_micGuid.c_str()) == 0) return &m;
+        return nullptr;
+    }
+    micstatus::State MicState()
+    {
+        const micstatus::MicView* v = MicView();
+        return v ? v->state : micstatus::State::Idle;
+    }
+    // A bypass blinks the flyout's dots 500/500 ms (steady with "Animation effects" off).
+    bool BlinkShown() { return !ui::AnimationsEnabled() || GetTickCount64() / 500 % 2 == 0; }
+    constexpr wchar_t kBypassText[] = L"Recorded without the effect: an app is using raw mode, or the effect is not running";
 
     const wchar_t* MicName()
     {
@@ -152,7 +296,7 @@ namespace
     bool g_recording = false;
     telemetry::Values g_live{};
     bool g_speech = false;          // with ~300 ms hold, so the dots don't flicker on every syllable
-    ULONGLONG g_speechAt = 0, g_alertUntil = 0, g_syncAlertUntil = 0;
+    ULONGLONG g_speechAt = 0, g_alertUntil = 0;
     // Sound is playing but (almost) no echo is being removed, e.g. a headset: shown once it lasts a few seconds
     // (AEC3 needs a moment to converge), cleared as soon as it removes a clear amount again.
     bool g_noEcho = false;
@@ -177,14 +321,8 @@ namespace
         if (g_recording && Sane(g_live.speech, 0.0f, 1.0f) >= 0.5f) { g_speech = true; g_speechAt = now; }
         else if (now - g_speechAt > 300) g_speech = false;
         if (g_recording && Sane(g_live.limiterDb, 0.0f, 99.0f) > 1.0f) g_alertUntil = now + 300;
-        // Echo timing out of order (2026-11-28), held 2 s so a single meter does not flicker:
-        // - the target itself inflated (normal: 40 ms or less, + at most 20 ms of jitter bumps; the bug took it to 100),
-        // - the queue well above its target (a resync acts at +25 ms, so +20 ms is not normal),
-        // - an echo too early to line up.
-        const float target = Sane(g_live.refTargetMs, 0.0f, 999.0f);
-        if (g_recording && g_live.aecRunning &&
-            (target > 60.0f || Sane(g_live.refBacklogMs, 0.0f, 999.0f) > target + 20.0f || g_live.timingCapped))
-            g_syncAlertUntil = now + 2000;
+        // Echo timing out of order: decided by the status model (micstatus::EchoAlert, one rule for this row and
+        // the tray icon, held 2 s), read from the watcher's view in RowState.
 
         const bool playing = g_recording && g_live.aecRunning && g_live.referenceDbfs >= -70.0f;
         const float removed = Sane(g_live.echoRemovedDb, 0.0f, 99.0f);
@@ -235,6 +373,12 @@ namespace
     // The dot and the status line under a row's name.
     ui::Dot RowState(const Settings& s, int row, std::wstring& detail)
     {
+        // Recorded past the effect (spec F1): every row says so, switched-off rows too; the dots blink red.
+        if (MicState() == micstatus::State::Bypassed)
+        {
+            detail = kBypassText;
+            return BlinkShown() ? ui::Dot::Alert : ui::Dot::None;
+        }
         if (!RowOn(s, row)) { detail = L"Off"; return ui::Dot::Off; }
         if (!g_recording)
         {
@@ -247,21 +391,28 @@ namespace
         {
         case ROW_AEC:
             if (!g_live.aecRunning) { detail = L"No speaker reference for this recording"; return ui::Dot::Hold; }
-            if (!(g_live.referenceDbfs >= -70.0f)) { detail = L"Waiting: nothing playing"; return ui::Dot::Hold; }
-            if (GetTickCount64() < g_syncAlertUntil)
+            if (const micstatus::MicView* v = MicView(); v && v->state == micstatus::State::EchoTiming)
             {
-                // Red: what is wrong, in one short line.
-                if (g_live.timingCapped)
-                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 echo too early!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f));
+                // Red, as the tray icon: what is wrong, in one short line, with the value that raised it (it stays
+                // red for 2 s after the condition ends, also when the sound stopped meanwhile).
+                const float removed = Sane(g_live.echoRemovedDb, 0.0f, 99.0f);
+                if (v->echoCause == micstatus::EchoCause::Backlog)
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 ref %.0f ms!", removed,
+                                 Sane(v->echoValues.refBacklogMs, 0.0f, 999.0f));
+                else if (v->echoCause == micstatus::EchoCause::Target)
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 target %.0f ms!", removed,
+                                 Sane(v->echoValues.refTargetMs, 0.0f, 999.0f));
                 else
-                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 ref %.0f ms!", Sane(g_live.echoRemovedDb, 0.0f, 99.0f),
-                                 Sane(g_live.refBacklogMs, 0.0f, 999.0f));
+                    _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 echo too early!", removed);
                 detail = buf;
                 return ui::Dot::Alert;
             }
+            if (!(g_live.referenceDbfs >= -70.0f)) { detail = L"Waiting: nothing playing"; return ui::Dot::Hold; }
             if (g_noEcho) { detail = L"Sound playing \x00B7 no echo picked up"; return ui::Dot::Lit; }
-            if (g_live.aecDelayMs >= 0 && g_live.aecDelayMs < 1000)
-                _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 %d ms", Sane(g_live.echoRemovedDb, 0.0f, 99.0f), g_live.aecDelayMs);
+            // Our own measurement of where the echo sits after the reference (the room AEC3 has). Not AEC3's
+            // delay figure: that one moves in 4 ms steps and sticks, so it says little.
+            if (g_live.echoAfterRefMs > -500.0f && g_live.echoAfterRefMs < 500.0f)
+                _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB \x00B7 %+.0f ms", Sane(g_live.echoRemovedDb, 0.0f, 99.0f), g_live.echoAfterRefMs);
             else
                 _snwprintf_s(buf, _TRUNCATE, L"Removing echo \x00B7 %.0f dB", Sane(g_live.echoRemovedDb, 0.0f, 99.0f));
             detail = buf;
@@ -344,7 +495,7 @@ namespace
         HDC dc = CreateCompatibleDC(wdc);
         HBITMAP bmp = CreateCompatibleBitmap(wdc, client.right, client.bottom);
         auto oldBmp = SelectObject(dc, bmp);
-        const ui::Theme t = ui::CurrentTheme();
+        const ui::Theme t = ui::CurrentTheme(ui::Mode::Windows);   // like Windows' own tray flyouts
         const UINT dpi = Dpi();
         const Settings& s = g_settings;
 
@@ -382,7 +533,7 @@ namespace
         // "More settings" link
         SelectObject(dc, body);
         RECT link = LinkRect();
-        ui::Text(dc, L"More settings\x2026", link, t.accent);
+        ui::Text(dc, L"More settings\x2026", link, t.link);
         if (g_cues && g_focus == F_LINK) ui::DrawFocus(dc, link, S(4), t, dpi);
         if (g_cues && g_focus == F_MIC && !ui::ListOpen()) ui::DrawFocus(dc, MicRect(), S(6), t, dpi);
 
@@ -392,14 +543,16 @@ namespace
             std::wstring detail;
             RowState(s, tip, detail);
             SelectObject(dc, note);
-            RECT m{0, 0, 0, 0};
-            DrawTextW(dc, detail.c_str(), -1, &m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             const RECT r = RowRect(tip);
-            RECT b{r.left + S(18), r.bottom - S(6), 0, r.bottom - S(6) + S(24)};
-            b.right = std::min<LONG>(b.left + m.right + S(20), client.right - S(6));
+            // Wraps onto more lines when it does not fit (the bypass text is long).
+            const LONG left = r.left + S(18), maxText = client.right - S(6) - left - S(18);
+            RECT m{0, 0, maxText, 0};
+            DrawTextW(dc, detail.c_str(), -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            RECT b{left, r.bottom - S(6), left + m.right + S(20), r.bottom - S(6) + std::max<LONG>(S(24), m.bottom + S(10))};
             ui::FillRound(dc, b, S(6), t.control);
             ui::FillRound(dc, b, S(6), t.line, 1.0f);
-            ui::Text(dc, detail, {b.left + S(10), b.top, b.right - S(8), b.bottom}, t.text);
+            ui::Text(dc, detail, {b.left + S(10), b.top + (b.bottom - b.top - m.bottom) / 2, b.right - S(8), b.bottom}, t.text,
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
         }
 
         SelectObject(dc, of);
@@ -439,6 +592,7 @@ namespace
     {
         if (i < 0 || i >= static_cast<int>(g_mics.size())) return;
         g_micGuid = g_mics[static_cast<size_t>(i)].guid;
+        app::SetLastMic(g_micGuid);   // the ranking's "last picked" (spec F3)
         ReloadSettings();
         g_speech = g_noEcho = false;
         g_lowEchoSince = 0;
@@ -450,18 +604,22 @@ namespace
     {
         RefreshMics();
         if (g_mics.empty()) return;
-        telemetry::Device live[telemetry::kMaxSlots];
-        const int n = telemetry::ReadAll(live);
+        // Each microphone's state from the watcher (spec F4): "recorded without the effect" / "echo timing" (red),
+        // "in use" (blue), "not connected", nothing when idle.
         std::vector<ui::ListItem> items;
         for (const app::Mic& m : g_mics)
         {
-            bool inUse = false;
-            for (int k = 0; k < n; ++k) inUse |= _wcsicmp(live[k].device, m.guid.c_str()) == 0;
-            items.push_back({m.name, inUse ? L"in use" : !m.connected ? L"not connected" : L"", inUse});
+            const micstatus::PickerLabel l = micstatus::Label(micstatus::StateOf(g_status.mics, m.guid), m.connected, false);
+            const ui::Mark mark = l.badge == micstatus::Badge::InUse ? ui::Mark::Blue
+                                  : l.badge == micstatus::Badge::Bypassed || l.badge == micstatus::Badge::EchoTiming ? ui::Mark::Red
+                                                                                                                       : ui::Mark::None;
+            // The flyout's list is narrow: "recorded without the effect" left the name about 13 characters (release
+            // review 2026-12-01). The settings window's wider list keeps the long text.
+            items.push_back({m.name, l.badge == micstatus::Badge::Bypassed ? std::wstring(L"bypassed") : l.text, mark});
         }
         RECT r = MicRect();
         MapWindowPoints(g_flyout, nullptr, reinterpret_cast<POINT*>(&r), 2);
-        ui::ShowList(g_flyout, r, items, MicIndex(g_micGuid), [](int i) { PickMic(i); });
+        ui::ShowList(g_flyout, r, items, MicIndex(g_micGuid), [](int i) { PickMic(i); }, ui::Mode::Windows);
     }
 
     void OpenSettings()
@@ -473,7 +631,13 @@ namespace
 
     void ShowFlyout()
     {
-        RefreshMics(true);
+        tray::RefreshThemeNow();   // never open with old colours, even if a settings message was missed
+        traystatus::FlyoutOpened();   // the user looked: a running bypass stops blinking (steady red)
+        traystatus::Poke();           // and the microphones are read again now
+        StatusChanged();
+        RefreshMics(true);         // hidden -> visible: open on the ranking (spec F3)
+        if (traylog::TestLog())
+            traylog::Write(L"[test] flyout opens on %s (%s)", MicName(), micstatus::StateText(MicState())[0] ? micstatus::StateText(MicState()) : L"idle");
         ReloadSettings();
         ReadLive();
         g_focus = F_MIC;
@@ -565,6 +729,9 @@ namespace
         }
         switch (msg)
         {
+        case WM_STATUS:
+            StatusChanged();
+            return 0;
         case WM_TRAY:
             // NOTIFYICON_VERSION_4: a left click arrives as NIN_SELECT (after WM_LBUTTONDOWN/UP, which we
             // ignore: handling both would open and immediately close the flyout). Keyboard: NIN_KEYSELECT.
@@ -617,6 +784,28 @@ namespace
             {
                 KillTimer(hwnd, kAddIconTimer);
                 AddTrayIcon();
+                return 0;
+            }
+            if (wp == kIconRetryTimer)
+            {
+                KillTimer(hwnd, kIconRetryTimer);
+                ShowStatus(true);
+                return 0;
+            }
+            if (wp == kBlinkTimer)
+            {
+                if (BlinkPhase())
+                    g_blinkOn = !g_blinkOn;
+                else
+                    UpdateBlink();   // the 60 s are over: steady red
+                ShowStatus();
+                return 0;
+            }
+            if (wp == kThemeTimer || wp == kThemeRecheck)
+            {
+                KillTimer(hwnd, wp);
+                if (ui::RefreshTheme()) ThemeChanged();
+                if (wp == kThemeTimer) SetTimer(hwnd, kThemeRecheck, 1500, nullptr);
                 return 0;
             }
             if (wp == kTipTimer)
@@ -686,22 +875,35 @@ namespace
             break;
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
+        case WM_SYSCOLORCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            // Read nothing here: these come as a burst, some values are written later by other components,
+            // and some COM calls fail inside a sent broadcast. Coalesce and read when the timer fires.
+            SetTimer(hwnd, kThemeTimer, 150, nullptr);
+            return 0;
         case WM_DPICHANGED:
-        {
-            UpdateIconImage();  // redraw the icon for the new theme / DPI
-            NOTIFYICONDATAW nid = g_nid;
-            nid.uFlags = NIF_ICON;
-            nid.hIcon = g_icon;
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
-            ui::ApplyWindowTheme(hwnd, ui::CurrentTheme());
-            InvalidateRect(hwnd, nullptr, FALSE);
+            ThemeChanged(false);   // redraw the icon and the flyout for the new DPI
             return 0;
         case WM_PAINT:
             Paint(hwnd);
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_ENDSESSION:   // sign-out or shutdown ends the process without ExitApp
+            if (wp && (lp & ENDSESSION_CLOSEAPP))
+            {
+                // Restart Manager (an installer replacing files in use) asks the app to close and waits for it:
+                // close properly instead of staying without the watcher (2026-12-01 review).
+                traylog::Write(L"Tray closing (Windows asked it to close, e.g. for an installer)");
+                app::ExitApp();
+                return 0;
+            }
+            if (wp)
+            {
+                traystatus::Stop();   // end lines for a bypass still running
+                traylog::Write(L"Tray stopped (Windows is signing out or shutting down)");
+            }
+            return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -722,7 +924,7 @@ namespace tray
                                    10, 10, nullptr, nullptr, inst, nullptr);
         if (!g_flyout)
             return false;
-        ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme());  // Windows 11 rounded corners + shadow, dark frame
+        ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme(ui::Mode::Windows));  // Windows 11 rounded corners + shadow, dark frame
         g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         // When the app runs elevated (e.g. started from an admin shell), Windows blocks messages from the
         // non-elevated taskbar (UIPI): allow the tray callback and Explorer's restart broadcast explicitly.
@@ -730,19 +932,57 @@ namespace tray
         ChangeWindowMessageFilterEx(g_flyout, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
         ChangeWindowMessageFilterEx(g_flyout, WM_COMMAND, MSGFLT_ALLOW, nullptr);
         AddTrayIcon();
+        // Elevated runs log into the elevating account's %TEMP%: say so, the log is then not in the usual place.
+        bool elevated = false;
+        HANDLE token = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        {
+            TOKEN_ELEVATION e{};
+            DWORD len = 0;
+            elevated = GetTokenInformation(token, TokenElevation, &e, sizeof(e), &len) && e.TokenIsElevated;
+            CloseHandle(token);
+        }
+        traylog::Write(L"Tray started, version %hs%s", WAE_VERSION_STR, elevated ? L", elevated" : L"");
+        traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
+        if (!traystatus::Start(g_flyout, WM_STATUS))
+            traylog::Write(L"Watcher: could not start; the tray shows no microphone status");
         return true;
     }
 
     void Shutdown()
     {
+        traystatus::Stop();   // before the window goes: logs the end of a bypass still running
+        traylog::Write(L"Tray stopped");
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        if (g_icon) DestroyIcon(g_icon);
         if (g_flyout) DestroyWindow(g_flyout);
+        for (HICON& icon : g_icons)
+        {
+            if (icon) DestroyIcon(icon);
+            icon = nullptr;
+        }
         for (HFONT f : {g_fonts.title, g_fonts.body, g_fonts.note, g_fonts.icons})
             if (f) DeleteObject(f);
         g_fonts = {};
-        g_icon = nullptr;
         g_flyout = nullptr;
+    }
+
+    void ThemePoke()
+    {
+        if (g_flyout) SetTimer(g_flyout, kThemeTimer, 150, nullptr);
+    }
+
+    void RefreshThemeNow()
+    {
+        // Read now, also inside a sent message: a tray click arrives that way (SendNotifyMessage), and the window
+        // must not open with old colours. A failed accent read keeps the last good palette. Inside a sent message
+        // read once more from the timer, in case a value was not written yet.
+        const bool changed = ui::RefreshTheme();
+        if (!g_flyout)
+            return;   // before tray::Init: nothing to redraw yet
+        if (changed)
+            ThemeChanged();
+        if (InSendMessage())
+            ThemePoke();
     }
 
     void SettingsChanged()

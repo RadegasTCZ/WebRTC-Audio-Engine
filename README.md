@@ -5,7 +5,8 @@ Author and maintainer: Radek Boruta ([RadegasTCZ](https://github.com/RadegasTCZ)
 A Windows 11 microphone **effect pack** (a Voice Clarity-style effect), built on upstream WebRTC audio processing.
 Once installed, choose **WebRTC Audio Engine** under Settings > System > Sound > (microphone) > Audio enhancements.
 
-Processing chain (48 kHz internally, other rates are resampled; the effect always adds exactly 50 ms of latency):
+Processing chain (48 kHz internally, other rates are resampled; the effect adds a fixed 50 ms of latency, a few ms
+more on a microphone that is resampled):
 cleanup filters (rumble high-pass 60/80/120 Hz, hiss low-pass 10/9/8 kHz, gentle/normal/strong) -> **AEC3** echo cancellation (with the speakers'
 loopback as reference, automatic echo timing and clock-rate tracking) -> **noise suppression** (6/12/18/21 dB)
 -> **AGC2** automatic gain -> -1 dBFS limiter. The mic volume slider is applied in software where the OEM chain
@@ -42,29 +43,52 @@ own chip) still applies. Nothing in an effect can change that; it is the app's c
   Effects in Windows 8.1", 2014), and Teams appears to behave the same way.
 - **Browsers** (Chrome, Edge and other Chromium-based ones, including web versions of call apps) may also open
   the microphone raw when they run their own echo cancellation, depending on the browser and the microphone.
-- **Discord** bypasses Windows' input processing by default; switch that option off in its voice settings.
+- **Discord** has an option in its voice settings to bypass Windows' input processing; it must be off for the
+  effect to reach Discord.
 - Most other apps (recorders, games' voice chat, apps that just use the default microphone) go through the effect.
 
-To check an app, start a call or recording in it and open the tray flyout: hollow rings next to the switches mean
-the effect is not processing that microphone right now, so the app is bypassing it (or uses another microphone).
+The tray icon shows it. Windows 11 first puts new tray icons behind the **^** arrow; to keep this one in sight,
+turn on **WebRTC Audio Engine** under Settings > Personalization > Taskbar > Other system tray icons.
+
+- A **blue dot** means a microphone is being recorded through the effect.
+- A **blinking red dot** means an app is recording a microphone that has WebRTC Audio Engine selected, but the
+  effect is not processing it: the app uses raw mode (or exclusive mode), or the effect is not running. It blinks
+  for a minute or until you open the flyout, then stays red while the recording lasts (steady from the start when
+  Windows' "Animation effects" is off). The flyout then opens on that microphone with its row dots red (blinking
+  too, unless animations are off); pointing at a row says "Recorded without the effect".
+- A **steady red dot** without that warning means the echo cancellation cannot line up the echo: it reaches the
+  microphone before the effect gets its copy of the speaker sound, so some echo may get through. The
+  flyout's echo cancellation row shows the value. It usually comes from a speaker device that delivers its sound in
+  large chunks (some Bluetooth, HDMI or USB devices). If it stays, collect the logs and report it.
+
+If every app shows the red warning, the effect itself is not running: collect the logs and report it. The script
+`scripts\Collect-Log.ps1` from this repository gathers them (the installer does not include it); see
+[Install for development](#install-for-development-admin-powershell) for where the logs are.
+
+Limits: Windows does not say which app records a microphone, or in which mode. If one app records a microphone in
+raw mode while another records the same microphone through the effect, the tray shows it as processed (blue). With
+more than 8 microphones in use at once, one without live meters is not checked.
 
 WebRTC Audio Engine is an independent project. It is not affiliated with or endorsed by Microsoft, Google, the WebRTC
 project or any other upstream author.
 
 ## Privacy
 Everything runs locally; there is no network code. The effect writes a diagnostic log on the PC (see below);
-it records settings, timings and levels, never audio. An administrator can switch on a short diagnostic audio
-recording (`DiagDumpSeconds` under `HKLM\SOFTWARE\WebrtcAudioEngine\Diagnostics`); it is off by default.
+it records settings, timings and levels, never audio. The tray app keeps a small log of its own in your temp folder:
+microphone names and when a microphone was recorded without the effect, never app names or audio. An
+administrator can switch on a short diagnostic audio recording (`DiagDumpSeconds` under
+`HKLM\SOFTWARE\WebrtcAudioEngine\Diagnostics`); it is off by default.
 
 ## Layout
 - `src/` the effect (APO DLL loaded by audiodg) and the processing core
-- `app/` "WebRTC Audio Engine Settings": settings window + tray flyout (microphone picker, activity dots), sharing one drawing kit (`Ui.*`)
+- `app/` "WebRTC Audio Engine Settings": settings window + tray flyout (microphone picker, activity dots) and the
+  tray icon's status (session watcher, status model), sharing one drawing kit (`Ui.*`)
 - `installer/` the MSI (`Product.wxs`) and its custom action (`SetupActions.cpp`)
 - `tools/` build-time helpers (`MakeIcon`: generates the app icon from `app/Glyph.h`)
 - `package/` driver packages: `component` (the effect), `app` (the settings app as a software component) and
   `extension` (attaches both to the PC)
 - `scripts/` build, install and settings scripts
-- `tests/` offline tests (`ProcessorTests`, `ApoHarness`), live checks (`CaptureTest`: mic; `PathProbe`: speaker path
+- `tests/` offline tests (`ProcessorTests`, `AppTests`: the settings app's colour and status logic, `ApoHarness`), live checks (`CaptureTest`: mic; `PathProbe`: speaker path
   vs echo reference; `ClockProbe`: real device clock rates) and `AecDumpXcorr` (echo timing in a diagnostic recording)
 - `third_party/` SpeexDSP resampler and WebRTC build stubs; see `third_party/UPSTREAM.md`
 
@@ -86,7 +110,7 @@ Built and tested with:
 .\scripts\Fetch-Upstream.ps1                      # once: pinned WebRTC + Abseil + Chromium sources into ..\upstream (content-checked)
 cmake -S . -B ..\build -G "Visual Studio 18 2026" -A x64
 cmake --build ..\build --config Release
-..\build\Release\ProcessorTests.exe               # offline tests of the processing core
+.\scripts\Run-Tests.ps1                           # offline tests: ProcessorTests (processing core) + AppTests (settings app)
 ..\build\Release\ApoHarness.exe ..\build\Release\WebrtcVoiceApo.dll
 .\scripts\Check-CpuSafety.ps1                     # every AVX instruction is behind a CPU check (runs on any x64 CPU)
 ```
@@ -98,11 +122,13 @@ cmake --build ..\build --config Release
 .\scripts\Install-Package.ps1       # install the effect pack + settings app (restarts Windows Audio)
 .\scripts\Install-SettingsApp.ps1   # optional: update just the settings app from the build folder
 .\scripts\Set-VoiceSettings.ps1     # show/change settings from the command line
-.\scripts\Collect-Log.ps1           # copy the newest log segments to ..\logs and show the end (-All, -Zip)
+.\scripts\Collect-Log.ps1           # copy the newest log segments + the tray log to ..\logs, show the end (-All, -Zip)
 ```
 The effect logs to audiodg's own temp folder, `C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp\WebrtcAudioEngine`
 (admins only), as `engine-<start time>.log` segments: a new one per audio session, per day and per 1 MB. It keeps
-the newest 10, none older than 14 days; uninstalling removes them.
+the newest 10, none older than 14 days; uninstalling removes them. The tray app logs to
+`%TEMP%\WebrtcAudioEngine-Tray\tray.log` of the signed-in user (rolled to `tray.old.log` at 256 KB); uninstalling
+leaves it.
 
 Installing the driver installs the settings app too: Windows runs `WebrtcAudioEngineSettings.exe /install` from the
 package, which adds it to Program Files, the Start menu, sign-in (tray icon) and, when installed without the

@@ -18,6 +18,8 @@
 #include "../src/Settings.h"
 #include "../src/Telemetry.h"
 #include "App.h"
+#include "TrayLog.h"
+#include "TrayStatus.h"
 #include "Ui.h"
 
 // ------------------------------------------------------------------------------------ microphones
@@ -95,7 +97,7 @@ namespace
                     const std::wstring form = PropString(ps, kFormFactor);
                     if (!desc.empty() && !form.empty())
                         e.kind = desc + L"|" + form;
-                    e.ourPack = _wcsicmp(PropString(ps, kSelectedPack).c_str(), kOurPack) == 0;
+                    e.ourPack = app::UsesOurPack(ps);
                     list.push_back(std::move(e));
                 }
                 if (ps) ps->Release();
@@ -258,6 +260,16 @@ namespace
     }
 }
 
+bool app::UsesOurPack(IPropertyStore* ps)
+{
+    return ps && _wcsicmp(PropString(ps, kSelectedPack).c_str(), kOurPack) == 0;
+}
+
+std::wstring app::EndpointGuid(const wchar_t* endpointId)
+{
+    return GuidOf(endpointId);
+}
+
 std::vector<app::Mic> app::FindMics()
 {
     const std::vector<Endpoint> all = AllCaptureEndpoints();
@@ -297,22 +309,52 @@ std::vector<app::Mic> app::FindMics()
     return mics;
 }
 
-std::wstring app::DefaultMicGuid()
+namespace
 {
-    std::wstring guid;
-    IMMDeviceEnumerator* en = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-                                   reinterpret_cast<void**>(&en))))
+    std::wstring DefaultCaptureGuid(ERole role)
     {
-        IMMDevice* dev = nullptr;
-        LPWSTR id = nullptr;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)) && SUCCEEDED(dev->GetId(&id)))
-            guid = GuidOf(id);
-        if (id) CoTaskMemFree(id);
-        if (dev) dev->Release();
-        en->Release();
+        std::wstring guid;
+        IMMDeviceEnumerator* en = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                       reinterpret_cast<void**>(&en))))
+        {
+            IMMDevice* dev = nullptr;
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, role, &dev)) && SUCCEEDED(dev->GetId(&id)))
+                guid = GuidOf(id);
+            if (id) CoTaskMemFree(id);
+            if (dev) dev->Release();
+            en->Release();
+        }
+        return guid;
     }
-    return guid;
+
+    constexpr wchar_t kUserKey[] = L"Software\\WebrtcAudioEngine";
+}
+
+std::wstring app::DefaultMicGuid() { return DefaultCaptureGuid(eConsole); }
+std::wstring app::DefaultCommsMicGuid() { return DefaultCaptureGuid(eCommunications); }
+
+std::wstring app::LastMic()
+{
+    wchar_t v[64] = {};
+    DWORD size = sizeof(v) - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_CURRENT_USER, kUserKey, L"LastMic", RRF_RT_REG_SZ, nullptr, v, &size) != ERROR_SUCCESS)
+        return L"";
+    return v;
+}
+
+void app::SetLastMic(const std::wstring& guid)
+{
+    if (guid.empty() || guid == LastMic())
+        return;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kUserKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(key, L"LastMic", 0, REG_SZ, reinterpret_cast<const BYTE*>(guid.c_str()),
+                   static_cast<DWORD>((guid.size() + 1) * sizeof(wchar_t)));
+    RegDeleteValueW(key, L"FlyoutMic");   // retired (2026-12-01): the flyout no longer opens on its own last pick
+    RegCloseKey(key);
 }
 
 // ------------------------------------------------------------------------------------ window
@@ -478,33 +520,53 @@ namespace
         Redraw();
     }
 
+    // A pick from the dropdown or the arrow keys: remembered as the ranking's "last picked" (spec F3;
+    // "Default (all microphones)" does not count).
     void SelectMic(int i)
     {
         if (i < 0 || i >= static_cast<int>(g_mics.size())) return;
         g_sel = i;
+        if (SelectedGuid()) app::SetLastMic(SelectedGuid());
         LoadUi();
+    }
+
+    // The microphone the window opens on (spec F3): a problem first, then one in use, the Windows default, the
+    // last picked, else "Default (all microphones)" (empty).
+    std::wstring RankedGuid()
+    {
+        std::vector<micstatus::ListMic> list;
+        for (const app::Mic& m : app::FindMics())
+            list.push_back({m.guid, m.connected, m.connected});   // connected = active with the effect selected
+        return micstatus::OpenOn(micstatus::Window::Settings, list, traystatus::Get().mics, app::DefaultMicGuid(),
+                                 app::DefaultCommsMicGuid(), app::LastMic())
+            .guid;
     }
 
     void OpenDeviceList()
     {
         Refresh(SelectedGuid() ? SelectedGuid() : L"");  // microphones may have come or gone
-        telemetry::Device live[telemetry::kMaxSlots];
-        const int n = telemetry::ReadAll(live);
+        // Each microphone's state from the tray's watcher (spec F4), after "custom".
+        const std::vector<micstatus::MicView> status = traystatus::Get().mics;
         std::vector<ui::ListItem> items;
         for (size_t i = 0; i < g_mics.size(); ++i)
         {
             const app::Mic& m = g_mics[i];
-            bool inUse = false;
-            for (int k = 0; k < n; ++k) inUse |= i > 0 && _wcsicmp(live[k].device, m.guid.c_str()) == 0;
-            std::wstring detail = i > 0 && Settings::IsDeviceCustom(m.guid.c_str()) ? L"custom" : L"";
-            if (i > 0 && !m.connected) detail = detail.empty() ? L"not connected" : detail + L" \x00B7 not connected";
-            if (inUse) detail = detail.empty() ? L"in use" : detail + L" \x00B7 in use";
-            items.push_back({m.name, detail, inUse});
+            if (i == 0)
+            {
+                items.push_back({m.name, L"", ui::Mark::None});   // "Default (all microphones)"
+                continue;
+            }
+            const micstatus::PickerLabel l =
+                micstatus::Label(micstatus::StateOf(status, m.guid), m.connected, Settings::IsDeviceCustom(m.guid.c_str()));
+            const ui::Mark mark = l.badge == micstatus::Badge::InUse ? ui::Mark::Blue
+                                  : l.badge == micstatus::Badge::Bypassed || l.badge == micstatus::Badge::EchoTiming ? ui::Mark::Red
+                                                                                                                       : ui::Mark::None;
+            items.push_back({m.name, l.text, mark});
         }
         RECT r = ControlRect(W_DEVICE);
         MapWindowPoints(g_wnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
         r.right = r.left + S(kW - 2 * kPad);
-        ui::ShowList(g_wnd, r, items, g_sel, [](int i) { SelectMic(i); });
+        ui::ShowList(g_wnd, r, items, g_sel, [](int i) { SelectMic(i); }, ui::Mode::App);
     }
 
     void Activate(int w, int segment = -1)
@@ -582,7 +644,7 @@ namespace
         HDC dc = CreateCompatibleDC(wdc);
         HBITMAP bmp = CreateCompatibleBitmap(wdc, client.right, client.bottom);
         auto oldBmp = SelectObject(dc, bmp);
-        const ui::Theme t = ui::CurrentTheme();
+        const ui::Theme t = ui::CurrentTheme(ui::Mode::App);
         const Settings& s = g_current;
         const bool edit = Editable();
         HBRUSH bg = CreateSolidBrush(t.bg);
@@ -683,7 +745,7 @@ namespace
         ui::Text(dc, L"Turn it on per microphone in Sound settings > Audio enhancements.",
                  Sr(kPad, kH - 98, kW - kPad, kH - 78), t.subtle);
         SelectObject(dc, body);
-        ui::Text(dc, L"Open sound settings", ControlRect(W_LINK), t.accent);
+        ui::Text(dc, L"Open sound settings", ControlRect(W_LINK), t.link);
         {
             RECT b = ControlRect(W_RESET);
             ui::FillRound(dc, b, S(6), !edit ? t.control : g_hot == W_RESET ? t.controlHover : t.control);
@@ -847,11 +909,13 @@ namespace
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) ui::CloseList();
+            else tray::RefreshThemeNow();   // never show old colours, even if a settings message was missed
             break;
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
-            ui::ApplyWindowTheme(hwnd, ui::CurrentTheme(), false);
-            Redraw();
+        case WM_SYSCOLORCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            tray::ThemePoke();   // read later, coalesced (TrayFlyout's theme timer redraws this window too)
             return 0;
         case WM_DPICHANGED:
         {
@@ -880,11 +944,25 @@ namespace
 
 void app::ShowMainWindow(const wchar_t* micGuid)
 {
-    Refresh(micGuid ? micGuid : SelectedGuid() ? SelectedGuid() : L"");
+    tray::RefreshThemeNow();
+    // "More settings..." passes the flyout's microphone; hidden -> visible opens on the ranking; a window that is
+    // already open (also minimized) keeps its selection: no switching under the user.
+    const bool open = IsWindowVisible(g_wnd) != FALSE;
+    Refresh(micGuid ? std::wstring(micGuid) : open ? std::wstring(SelectedGuid() ? SelectedGuid() : L"") : RankedGuid());
     LoadUi();
+    if (traylog::TestLog())
+        traylog::Write(L"[test] settings window %s on %s", open ? L"stays" : L"opens", g_mics[static_cast<size_t>(g_sel)].name.c_str());
     ShowWindow(g_wnd, SW_RESTORE);
     ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
+}
+
+void app::ThemeChanged()
+{
+    if (!g_wnd) return;
+    ui::CloseList();
+    ui::ApplyWindowTheme(g_wnd, ui::CurrentTheme(ui::Mode::App), false);
+    Redraw();
 }
 
 void app::ExitApp()
@@ -943,9 +1021,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     rc = {0, 0, S(kW), S(kH)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, g_dpi);
     SetWindowPos(g_wnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    ui::ApplyWindowTheme(g_wnd, ui::CurrentTheme(), false);
+    ui::ApplyWindowTheme(g_wnd, ui::CurrentTheme(ui::Mode::App), false);
     ChangeWindowMessageFilterEx(g_wnd, g_showMsg, MSGFLT_ALLOW, nullptr);  // a non-elevated second launch may ask us to show
-    Refresh(app::DefaultMicGuid());
+    Refresh(RankedGuid());   // the watcher has not run yet: no state, so the default, the last picked, or "Default"
     LoadUi();
     tray::Init(inst);
     if (!trayOnly)

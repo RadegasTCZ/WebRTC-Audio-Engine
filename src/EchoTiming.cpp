@@ -201,10 +201,11 @@ void EchoTimingController::Reset(int currentDelaySamples) noexcept
     m_settle = 0;
     m_count = 0;
     m_agreed = false;
+    m_capped = false;
     m_lastRaw = 0.0f;
 }
 
-EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingResult& r, int refSlackSamples) noexcept
+EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingResult& r, int refSlackSamples, int refShiftSamples) noexcept
 {
     Decision d;
     d.delaySamples = m_delay;
@@ -234,22 +235,36 @@ EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingRe
     m_lastRaw = agreed;
     d.rawOffsetMs = agreed;
     d.agreedNow = true;
-    float neededMs = std::max(0.0f, kMarginMs - agreed);
-    // Raw is measured after the reference path, so a reference shift simply shows as a higher raw next time.
-    // Shift whole ms only, and only when it is worth a change (same hysteresis as the delay).
+    // Raw is measured after the reference path, so it already contains the shift applied so far. Total = what
+    // it takes to reach the margin with the reference at its unshifted place.
+    const float shiftNowMs = static_cast<float>(std::max(0, refShiftSamples)) / 48.0f;
     const float slackMs = static_cast<float>(std::max(0, refSlackSamples)) / 48.0f;
-    float shiftMs = std::floor(std::min(neededMs, slackMs));
-    if (shiftMs < kChangeMs)
-        shiftMs = 0.0f;
-    neededMs -= shiftMs;
-    if (neededMs > kMaxDelayMs)
-    {
+    const float totalMs = std::max(0.0f, kMarginMs - agreed + shiftNowMs);
+    // Mic delay first; the reference covers only what is beyond the mic delay's reach (whole ms, as far as the
+    // backlog allows), and gives back what is no longer needed once that is worth a change.
+    float shiftWantMs = totalMs > kMaxDelayMs ? std::ceil(totalMs - kMaxDelayMs) : 0.0f;
+    shiftWantMs = std::min(shiftWantMs, std::max(shiftNowMs, std::floor(shiftNowMs + slackMs)));
+    float deltaMs = shiftWantMs - shiftNowMs;
+    if ((deltaMs < 0.0f && deltaMs > -kChangeMs) || (deltaMs > 0.0f && deltaMs < 1.0f))
+        deltaMs = 0.0f;
+    const int shift = static_cast<int>(std::lround(deltaMs * 48.0f));
+    float neededMs = std::max(0.0f, totalMs - shiftNowMs - static_cast<float>(shift) / 48.0f);
+    const bool beyond = neededMs > kMaxDelayMs;   // the margin is not reached even with the reference moved
+    if (beyond)
         neededMs = kMaxDelayMs;
-        d.capped = true;
-    }
     const int needed = static_cast<int>(std::lround(neededMs * 48.0f));
-    const int shift = static_cast<int>(shiftMs) * 48;
-    if (shift == 0 && std::abs(needed - m_delay) < static_cast<int>(kChangeMs * 48.0f))
+    // A small move is not worth a change, except on the way to the full delay when the margin is beyond reach:
+    // there every millisecond counts, and the value cannot wander (it is the limit).
+    const bool change = shift != 0 ||
+                        (beyond ? needed != m_delay : std::abs(needed - m_delay) >= static_cast<int>(kChangeMs * 48.0f));
+    // Where the echo ends with what is decided here (the reference move and the mic delay in effect after it).
+    // Capped = out of reach: below the floor. Short of the margin but above the floor is not capped: AEC3
+    // works there, so the timing is kept and remembered (full review 2026-12-01). Once set, the flag ends only
+    // kFloorHystMs above the floor, so a microphone that sits on the limit does not flip it.
+    d.echoEndMs = agreed + static_cast<float>(shift + (change ? needed : m_delay)) / 48.0f;
+    m_capped = d.echoEndMs < (m_capped ? kFloorMs + kFloorHystMs : kFloorMs);
+    d.capped = m_capped;
+    if (!change)
         return d;
     d.refShiftSamples = shift;
 

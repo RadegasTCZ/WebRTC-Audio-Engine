@@ -61,26 +61,78 @@ namespace telemetry
         Section* s = OpenSection();
         if (!s)
             return nullptr;
-        const LONG64 key = KeyOf(endpointId);
-        auto setName = [&](Slot& slot) {
-            wcsncpy_s(slot.name, friendlyName ? friendlyName : L"Microphone", _TRUNCATE);
-            wcsncpy_s(slot.device, deviceGuid ? deviceGuid : L"", _TRUNCATE);
+        // nullptr: more than kMaxSlots active devices, no meters for this one
+        return ClaimSlotIn(*s, KeyOf(endpointId), GetTickCount64(), friendlyName ? friendlyName : L"Microphone",
+                           deviceGuid ? deviceGuid : L"");
+    }
+
+    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now, const wchar_t* name, const wchar_t* device) noexcept
+    {
+        // Stale = not updated for kSlotStaleMs. A tick newer than `now` (its owner published meanwhile) is fresh.
+        auto stale = [&](const Slot& slot) { const uint64_t t = slot.tickMs; return now > t && now - t > kSlotStaleMs; };
+        auto setNames = [&](Slot& slot) {
+            if (name) wcsncpy_s(slot.name, name, _TRUNCATE);
+            if (device) wcsncpy_s(slot.device, device, _TRUNCATE);
         };
-        for (Slot& slot : s->slots)  // same device already has a slot (another stream of it)
-            if (slot.key == key) { setName(slot); return &slot; }
-        const uint64_t now = GetTickCount64();
-        for (Slot& slot : s->slots)  // free or stale slot
-        {
-            const LONG64 old = slot.key;
-            if ((old == 0 || now - slot.tickMs > kSlotStaleMs) && InterlockedCompareExchange64(&slot.key, key, old) == old)
+        // A slot that changes owner: odd seq while the names and values change (readers skip it), so the tray
+        // never sees the new owner's tick with the previous owner's name or meters (2026-12-01 review).
+        const uint64_t claimTick = now > kClaimAgeMs ? now - kClaimAgeMs : 0;
+        auto take = [&](Slot& slot) {
+            const uint32_t even = slot.seq & ~1u;   // never inherit a half-finished update
+            slot.seq = even + 1;
+            setNames(slot);
+            slot.values = Values{};
+            slot.tickMs = claimTick;  // not current for readers, not stale for another device for 3 s
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&slot.seq), static_cast<LONG>(even + 2));   // full barrier
+            return &slot;
+        };
+        auto own = [&](Slot& slot) {   // another stream of the same device, or this stream locking again
+            setNames(slot);
+            if (slot.tickMs >= claimTick)
+                return &slot;   // published within 2 s (another stream of this device runs): keep its meters and tick
+            // Nobody publishes: the meters are an earlier stream's (maybe an echo alert). Clear them like a take,
+            // so the tray never shows them as this stream's (they looked current for ~0.3 s before 2026-12-01).
+            // A writer holding the slot right now means it is current after all: then leave it.
+            const uint32_t s = slot.seq;
+            if (!(s & 1u) && static_cast<uint32_t>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&slot.seq),
+                                                                              static_cast<LONG>(s + 1), static_cast<LONG>(s))) == s)
             {
-                setName(slot);
-                slot.tickMs = now;  // fresh: not stale for another device until it stops publishing
-                slot.seq &= ~1u;    // never inherit a half-finished update
-                return &slot;
+                slot.values = Values{};
+                slot.tickMs = claimTick;
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&slot.seq), static_cast<LONG>(s + 2));   // full barrier
             }
+            return &slot;
+        };
+        for (Slot& slot : s.slots)
+            if (slot.key == key) return own(slot);
+        // A free slot first, only then a stale one (2026-12-01): taking the first stale slot in index order
+        // could take the slot of a microphone that is merely paused while free slots were left, and that
+        // microphone then had no meters after it resumed (a false "recorded without the effect" in the tray).
+        // A lost compare-exchange may have been won by another stream of the same device: then share its slot.
+        // Left open (rare, older than 2026-12-01): two devices racing for the same stale slot in the few
+        // instructions between one's compare-exchange and its tick write.
+        for (Slot& slot : s.slots)
+            if (slot.key == 0)
+            {
+                if (InterlockedCompareExchange64(&slot.key, key, 0) == 0) return take(slot);
+                if (slot.key == key) return own(slot);
+            }
+        for (int attempt = 0; attempt < kMaxSlots; ++attempt)   // the longest unused stale slot
+        {
+            Slot* oldest = nullptr;
+            for (Slot& slot : s.slots)
+            {
+                if (slot.key == key) return own(slot);
+                if (slot.key != 0 && stale(slot) && (!oldest || slot.tickMs < oldest->tickMs))
+                    oldest = &slot;
+            }
+            if (!oldest)
+                return nullptr;
+            const LONG64 old = oldest->key;
+            if (old != 0 && stale(*oldest) && InterlockedCompareExchange64(&oldest->key, key, old) == old)
+                return take(*oldest);
         }
-        return nullptr;  // more than kMaxSlots active devices: no meters for this one
+        return nullptr;
     }
 
     // Several streams of one microphone share its slot: a writer takes the slot by moving seq from even
@@ -117,7 +169,10 @@ namespace telemetry
                 {
                     const uint32_t s1 = slot.seq;
                     if (s1 & 1u)
+                    {
+                        YieldProcessor();   // a write in progress: give it a moment (full review 2026-12-01)
                         continue;
+                    }
                     std::atomic_thread_fence(std::memory_order_acquire);
                     Device d{};
                     std::memcpy(d.name, slot.name, sizeof(d.name));
@@ -128,7 +183,7 @@ namespace telemetry
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (slot.seq != s1)
                         continue;
-                    if (tick && now - tick <= maxAgeMs)
+                    if (tick && (tick >= now || now - tick <= maxAgeMs))   // published after `now` was read: fresh
                         out[n++] = d;
                     break;
                 }
