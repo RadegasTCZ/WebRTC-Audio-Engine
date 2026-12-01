@@ -163,8 +163,9 @@ static void TestGuardKnownPalettes()
 {
     std::printf("[2] Windows' shades: default blue, this PC, the next shade, the default blue as last resort\n");
     const theme::Surfaces dark = theme::DefaultSurfaces(true), light = theme::DefaultSurfaces(false);
-    EXPECT(dark.bg == Hex(0x202020) && dark.card == Hex(0x2B2B2B) && dark.control == Hex(0x383838), "dark surfaces");
-    EXPECT(light.bg == Hex(0xF3F3F3) && light.card == Hex(0xFFFFFF) && light.control == Hex(0xF0F0F0), "light surfaces");
+    // control = the hovered row (ui::Theme::controlHover), the surface the app checks (review 2026-12-01).
+    EXPECT(dark.bg == Hex(0x202020) && dark.card == Hex(0x2B2B2B) && dark.control == Hex(0x404040), "dark surfaces");
+    EXPECT(light.bg == Hex(0xF3F3F3) && light.card == Hex(0xFFFFFF) && light.control == Hex(0xE8E8E8), "light surfaces");
 
     const theme::AccentPalette& blue = theme::kDefaultBlue;
     EXPECT(ToHex(theme::SwitchAccent(blue, true, dark)) == 0x4CC2FF, "default blue, dark switch #%06X", ToHex(theme::SwitchAccent(blue, true, dark)));

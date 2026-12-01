@@ -35,6 +35,7 @@ namespace
     // read again, and once more 1.5 s later (kThemeRecheck) for late writers such as the wallpaper accent.
     constexpr UINT_PTR kThemeTimer = 4, kThemeRecheck = 5;
     constexpr UINT_PTR kBlinkTimer = 6;   // the red dot blinks 500/500 ms while a bypass is in its blink phase
+    constexpr UINT_PTR kIconRetryTimer = 7;   // a refused icon update is tried again (else it could stay red)
     constexpr UINT kTipDelayMs = 400;
     enum MenuCmd : UINT { CMD_OPEN = 1, CMD_EXIT };
 
@@ -47,8 +48,9 @@ namespace
     // ---------------------------------------------------------------- tray icon (drawn at runtime)
 
     // Status dot (spec F2): none when idle, fixed blue while working, red for a problem (not the accent: a red or
-    // green accent must not look like an alert). Three images, rebuilt on a theme or DPI change.
-    enum IconImage { IMG_PLAIN, IMG_BLUE, IMG_RED, IMG_COUNT };
+    // green accent must not look like an alert). The images are rebuilt on a theme or DPI change. IMG_GAP: the
+    // bars as with a dot, without it (the blink's off phase: only the dot blinks, the bars stay as they are).
+    enum IconImage { IMG_PLAIN, IMG_BLUE, IMG_RED, IMG_GAP, IMG_COUNT };
     HICON g_icons[IMG_COUNT] = {};
     traystatus::View g_status;   // the watcher's last state, as the tray shows it
     bool g_blinkOn = true;       // blink phase: the red dot is shown
@@ -83,7 +85,7 @@ namespace
         const uint32_t ink = TaskbarIsDark() ? 0xFFFFFF : 0x202020;
         const glyph::Dot dot = glyph::DotAt(size);
         glyph::Render(size, static_cast<uint32_t*>(bits), ink, 0, image == IMG_PLAIN ? nullptr : &dot);
-        if (image != IMG_PLAIN)   // the ring in the bars' colour keeps the dot visible on an accent-coloured taskbar
+        if (image == IMG_BLUE || image == IMG_RED)   // the ring in the bars' colour keeps the dot visible on an accent taskbar
             glyph::StatusDot(size, static_cast<uint32_t*>(bits), Rgb(image == IMG_BLUE ? theme::kStatusBlue : theme::kStatusRed), ink);
         HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
         ICONINFO ii{TRUE, 0, 0, mask, color};
@@ -117,12 +119,14 @@ namespace
         {
         case micstatus::State::Working: return IMG_BLUE;
         case micstatus::State::EchoTiming: return IMG_RED;
-        case micstatus::State::Bypassed: return BlinkPhase() && !g_blinkOn ? IMG_PLAIN : IMG_RED;
+        case micstatus::State::Bypassed: return BlinkPhase() && !g_blinkOn ? IMG_GAP : IMG_RED;
         default: return IMG_PLAIN;
         }
     }
 
     // Shows the wanted image and hover text; NIM_MODIFY only when either changed (force: the images were redrawn).
+    // Every update carries the hover text with NIF_SHOWTIP: with NOTIFYICON_VERSION_4 an update without it may
+    // switch the standard tooltip off. A refused update is tried again after 1 s.
     void ShowStatus(bool force = false)
     {
         const IconImage image = WantedImage();
@@ -130,27 +134,26 @@ namespace
         if (!imageChanged && !tipChanged)
             return;
         NOTIFYICONDATAW nid = g_nid;
-        nid.uFlags = 0;
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        wcsncpy_s(nid.szTip, g_status.hoverText.c_str(), _TRUNCATE);
         if (imageChanged)
         {
             nid.uFlags |= NIF_ICON;
             nid.hIcon = g_icons[image];
         }
-        if (tipChanged)
+        if (!Shell_NotifyIconW(NIM_MODIFY, &nid))
         {
-            nid.uFlags |= NIF_TIP | NIF_SHOWTIP;
-            wcsncpy_s(nid.szTip, g_status.hoverText.c_str(), _TRUNCATE);
+            SetTimer(g_flyout, kIconRetryTimer, 1000, nullptr);
+            return;
         }
-        if (Shell_NotifyIconW(NIM_MODIFY, &nid))
+        KillTimer(g_flyout, kIconRetryTimer);
+        if (traylog::TestLog() && image != g_shownImage)
         {
-            if (traylog::TestLog() && image != g_shownImage)
-            {
-                static const wchar_t* const names[IMG_COUNT] = {L"plain", L"blue", L"red"};
-                traylog::Write(L"[test] icon %s%s", names[image], BlinkPhase() ? L" (blinking)" : L"");
-            }
-            g_shownImage = image;
-            g_shownTip = g_status.hoverText;
+            static const wchar_t* const names[IMG_COUNT] = {L"plain", L"blue", L"red", L"red, dot off"};
+            traylog::Write(L"[test] icon %s%s", names[image], BlinkPhase() ? L" (blinking)" : L"");
         }
+        g_shownImage = image;
+        g_shownTip = g_status.hoverText;
     }
 
     // Starts or stops the blink timer for the current state. A blink starts with the dot shown.
@@ -171,6 +174,11 @@ namespace
     void StatusChanged(bool force = false)
     {
         g_status = traystatus::Get();
+        if (g_flyout && IsWindowVisible(g_flyout) && g_status.blinkUntilMs > GetTickCount64())
+        {
+            traystatus::FlyoutOpened();   // a bypass that starts while the flyout is open: it is seen, no blink
+            g_status = traystatus::Get();
+        }
         UpdateBlink();
         ShowStatus(force);
         if (g_flyout && IsWindowVisible(g_flyout))
@@ -178,7 +186,8 @@ namespace
     }
 
     // The theme (modes, accent, animations) or the DPI changed: redraw the icon, the flyout and the settings window.
-    void ThemeChanged()
+    // logTheme: the colours changed (a DPI change alone writes no "Theme:" line).
+    void ThemeChanged(bool logTheme = true)
     {
         UpdateIconImages();
         StatusChanged(true);   // new images; "Animation effects" may have changed: blink or not
@@ -186,7 +195,8 @@ namespace
         ui::ApplyWindowTheme(g_flyout, ui::CurrentTheme(ui::Mode::Windows));
         InvalidateRect(g_flyout, nullptr, FALSE);
         app::ThemeChanged();
-        traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
+        if (logTheme)
+            traylog::Write(L"Theme: %s", ui::ThemeSummary().c_str());
     }
 
     // Adds the tray icon. At sign-in Explorer may be too busy and NIM_ADD times out without a later
@@ -769,6 +779,12 @@ namespace
                 AddTrayIcon();
                 return 0;
             }
+            if (wp == kIconRetryTimer)
+            {
+                KillTimer(hwnd, kIconRetryTimer);
+                ShowStatus(true);
+                return 0;
+            }
             if (wp == kBlinkTimer)
             {
                 if (BlinkPhase())
@@ -859,7 +875,7 @@ namespace
             SetTimer(hwnd, kThemeTimer, 150, nullptr);
             return 0;
         case WM_DPICHANGED:
-            ThemeChanged();   // redraw the icon and the flyout for the new DPI
+            ThemeChanged(false);   // redraw the icon and the flyout for the new DPI
             return 0;
         case WM_PAINT:
             Paint(hwnd);
@@ -942,13 +958,16 @@ namespace tray
 
     void RefreshThemeNow()
     {
-        // Inside a sent message (e.g. a broadcast) some reads may fail: leave it to the timer then.
+        // Read now, also inside a sent message: a tray click arrives that way (SendNotifyMessage), and the window
+        // must not open with old colours. A failed accent read keeps the last good palette. Inside a sent message
+        // read once more from the timer, in case a value was not written yet.
+        const bool changed = ui::RefreshTheme();
         if (!g_flyout)
-            ui::RefreshTheme();   // before tray::Init: nothing to redraw yet
-        else if (InSendMessage())
-            ThemePoke();
-        else if (ui::RefreshTheme())
+            return;   // before tray::Init: nothing to redraw yet
+        if (changed)
             ThemeChanged();
+        if (InSendMessage())
+            ThemePoke();
     }
 
     void SettingsChanged()

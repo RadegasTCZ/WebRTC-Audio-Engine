@@ -39,9 +39,10 @@ namespace ui
         Snapshot g_snap;
         bool g_snapRead = false, g_paletteRead = false;
 
-        bool DarkSetting(const wchar_t* value)
+        // A missing value counts as dark for the Windows mode (the taskbar, as before 2026-12-01) and light for apps.
+        bool DarkSetting(const wchar_t* value, bool missingDark)
         {
-            DWORD v = 1, size = sizeof(v);
+            DWORD v = missingDark ? 0 : 1, size = sizeof(v);
             RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", value, RRF_RT_REG_DWORD,
                          nullptr, &v, &size);
             return v == 0;
@@ -75,8 +76,8 @@ namespace ui
     bool RefreshTheme()
     {
         Snapshot s = g_snap;
-        s.windowsDark = DarkSetting(L"SystemUsesLightTheme");
-        s.appDark = DarkSetting(L"AppsUseLightTheme");
+        s.windowsDark = DarkSetting(L"SystemUsesLightTheme", true);
+        s.appDark = DarkSetting(L"AppsUseLightTheme", false);
         BOOL anim = TRUE;
         s.animations = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0) || anim != FALSE;
         // A failed read keeps the last good palette (a passing failure must not flash the default blue);

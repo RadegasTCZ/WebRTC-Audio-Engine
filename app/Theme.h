@@ -29,7 +29,7 @@ namespace theme
     {
         COLORREF bg, card, control;
     };
-    // The values ui::CurrentTheme() uses today for that mode.
+    // The values ui::CurrentTheme() checks against for that mode (bg, card, controlHover).
     Surfaces DefaultSurfaces(bool dark);
 
     inline constexpr double kSwitchContrast = 3.0;   // WCAG 1.4.11, non-text (switch fill, selected segment, list pill)

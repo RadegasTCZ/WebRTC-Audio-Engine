@@ -44,7 +44,9 @@ namespace theme
 
     Surfaces DefaultSurfaces(bool dark)
     {
-        return dark ? Surfaces{RGB(32, 32, 32), RGB(43, 43, 43), RGB(56, 56, 56)} : Surfaces{RGB(243, 243, 243), RGB(255, 255, 255), RGB(240, 240, 240)};
+        // `control` is the hovered control colour (ui::Theme::controlHover): the list pill also sits on a hovered
+        // row, and that is the surface closer to the accent in both modes, so the app checks against it.
+        return dark ? Surfaces{RGB(32, 32, 32), RGB(43, 43, 43), RGB(64, 64, 64)} : Surfaces{RGB(243, 243, 243), RGB(255, 255, 255), RGB(232, 232, 232)};
     }
 
     COLORREF SwitchAccent(const AccentPalette& p, bool dark, const Surfaces& s)
