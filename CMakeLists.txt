@@ -112,6 +112,11 @@ add_dependencies(ApoHarness WebrtcVoiceApo)
 add_executable(ProcessorTests tests/ProcessorTests.cpp)
 target_link_libraries(ProcessorTests PRIVATE voice_core)
 
+# Offline tests of the settings app's pure logic (accent contrast guard). No window, no audio.
+add_executable(AppTests tests/AppTests.cpp app/Theme.cpp app/Theme.h)
+target_compile_definitions(AppTests PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(AppTests PRIVATE /W4 /permissive-)
+
 # Opens the mic through WASAPI in a chosen category / RAW mode and reports errors + level.
 add_executable(CaptureTest tests/CaptureTest.cpp)
 target_compile_definitions(CaptureTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
