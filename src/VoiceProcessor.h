@@ -119,7 +119,8 @@ public:
         float echoRemovedDb = 0, agcGainDb = 0, limiterDb = 0;
         float speech = 0;  // mean speech probability (AGC2 voice detector, runs even when AGC is off)
         int aecDelayMs = -1;  // AEC3's own estimate of the echo delay (reference -> microphone); -1 = no AEC3
-        float refBacklog = 0;    // echo reference backlog (samples, smoothed) held by ReferenceSync
+        static constexpr float kNoBacklog = -1.0f;   // the reference is not flowing (ReferenceSync::BacklogValid)
+        float refBacklog = kNoBacklog;   // echo reference backlog (samples, smoothed) held by ReferenceSync
         int refTarget = 0;       // the backlog it holds
         float refPpm = 0;        // its rate correction
         uint64_t refResyncs = 0; // jumps back to the target since the stream started

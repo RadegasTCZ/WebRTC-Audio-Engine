@@ -3,7 +3,9 @@
 // Offline tests for VoiceProcessor (HPF + WebRTC NS chain), no audio engine involved.
 #include "../src/VoiceProcessor.h"
 #include "../src/EchoTimeline.h"
+#include "../src/Telemetry.h"
 #include "rtc_base/cpu_info.h"
+#include <memory>
 #include <string>
 #include <cmath>
 #include <limits>
@@ -82,6 +84,78 @@ static bool AllFinite(const std::vector<float>& s)
 {
     for (float v : s) if (!std::isfinite(v)) return false;
     return true;
+}
+
+// Own functions (own stack frames): main() already holds many large objects.
+static void TestBacklogValidity()
+{
+    std::printf("reference sync: backlog only while the reference flows (2026-12-01)\n");
+    // The speakers stop and start again: stops of 0.15, 1 and 3 s and two 0.3 s notification sounds, with
+    // the writes at four different positions inside a block. When the speakers stopped, the estimate kept
+    // counting for up to 100 ms after the last write and a resync stored a made-up backlog (~target +
+    // 20-30 ms) that stayed until the next settle; the tray's echo row turned red when sound resumed.
+    // Now: every block whose backlog is marked valid sits within 10 ms of the target, and the tray's rule
+    // (backlog > target + 20 ms on a 100 ms meter) never fires.
+    auto playing = [](int b) {
+        return !((b >= 1000 && b < 1015) || (b >= 2000 && b < 2100) || (b >= 3000 && b < 3300) ||
+                 (b >= 4000 && b < 4200) || (b >= 4230 && b < 4500) || (b >= 4530 && b < 4800));
+    };
+    int badValid = 0, alerts = 0, lockedOff = 0, validAfterResume = 0;
+    float worst = 0.0f;
+    for (int offset : {0, 120, 240, 360})
+    {
+        ReferenceRing ring;
+        ring.Init(48000);
+        auto sync = std::make_unique<ReferenceSync>();
+        std::vector<float> chunk(480, 0.1f), out(480);
+        for (int b = 0; b < 60 * 100; ++b)
+        {
+            const int64_t now = static_cast<int64_t>(b + 1) * 480;
+            if (playing(b)) ring.Write(chunk.data(), 480, now - offset);
+            sync->Pull(ring, out.data(), 480, now, 48000);
+            const float off = sync->BacklogSamples() - static_cast<float>(sync->TargetSamples());
+            if (sync->Locked() && std::fabs(off) > 480.0f) ++lockedOff;   // what a "running" gate would publish
+            if (sync->BacklogValid())
+            {
+                worst = std::max(worst, std::fabs(off));
+                if (std::fabs(off) > 480.0f) ++badValid;
+                if (b >= 4860) ++validAfterResume;   // the last resume settles 0.5 s after 48 s
+            }
+            if (b % 10 == 9 && sync->BacklogValid() && off > 960.0f) ++alerts;
+        }
+    }
+    std::printf("    valid backlog at most %.1f ms off the target; %d block(s) running with a made-up backlog (now not published)\n",
+                worst / 48.0, lockedOff);
+    EXPECT(badValid == 0, "%d valid block(s) more than 10 ms off the target", badValid);
+    EXPECT(alerts == 0, "%d echo-row alert(s) from the backlog", alerts);
+    EXPECT(validAfterResume > 4 * 1000, "only %d valid block(s) after the last resume", validAfterResume);
+}
+
+static void TestSlotClaim()
+{
+    std::printf("telemetry: a slot claim takes a free slot before a stale one (2026-12-01)\n");
+    // A paused microphone's slot goes stale after 5 s; a new microphone used to take it although free slots
+    // were left, and the paused one had no meters after it resumed.
+    auto sec = std::make_unique<telemetry::Section>();
+    auto& sl = sec->slots;
+    const uint64_t now = 100000;
+    sl[0].key = 11;
+    sl[0].tickMs = now - 6000;   // paused for 6 s
+    EXPECT(telemetry::ClaimSlotIn(*sec, 22, now) == &sl[1], "a stale slot was taken while free ones were left");
+    EXPECT(sl[0].key == 11, "the paused microphone lost its slot");
+    EXPECT(sl[1].tickMs == now, "a claimed slot is not marked fresh");
+    EXPECT(telemetry::ClaimSlotIn(*sec, 11, now) == &sl[0], "the resumed microphone did not get its own slot back");
+    for (int i = 0; i < telemetry::kMaxSlots; ++i)
+    {
+        sl[i].key = 100 + i;
+        sl[i].tickMs = now - 1000;
+    }
+    sl[3].tickMs = now - 9000;
+    sl[5].tickMs = now - 7000;
+    EXPECT(telemetry::ClaimSlotIn(*sec, 999, now) == &sl[3], "not the longest unused stale slot");
+    EXPECT(sl[3].key == 999 && sl[3].tickMs == now, "the stale slot was not taken over");
+    sl[5].tickMs = now + 50;     // its owner published after `now` was read: fresh, not stale
+    EXPECT(telemetry::ClaimSlotIn(*sec, 1000, now) == nullptr, "a slot was taken although none was stale");
 }
 
 int main()
@@ -1018,6 +1092,9 @@ int main()
             EXPECT(removed > 30.0, "only %.1f dB echo removed", removed);
         }
     }
+
+    TestBacklogValidity();
+    TestSlotClaim();
 
     {
         std::printf("reference sync: capture pause, then idle speakers (2026-11-28 regression)\n");

@@ -63,6 +63,7 @@ void ReferenceSync::Reset() noexcept
     m_settleSum = 0.0;
     m_target = kStartCap;
     m_fillEma = 0.0;
+    m_backlogValid = false;
     m_ratePpb.store(0);
     m_ratioPpm = 0.0;
     m_resyncs = m_dry = 0;
@@ -125,6 +126,7 @@ bool ReferenceSync::Fill(ReferenceRing& ring, size_t upTo) noexcept
 
 bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTicks, int64_t freq) noexcept
 {
+    m_backlogValid = false;   // set again only at the end of a block that delivered reference while running
     auto silence = [&] {
         std::fill(out, out + n, 0.0f);
         ++m_dry;
@@ -327,5 +329,6 @@ bool ReferenceSync::Pull(ReferenceRing& ring, float* out, int n, int64_t nowTick
         out[i] = acc;
         m_pos += ratio;
     }
+    m_backlogValid = m_state == State::Running;
     return true;
 }

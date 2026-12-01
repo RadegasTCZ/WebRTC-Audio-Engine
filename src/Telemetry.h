@@ -31,12 +31,15 @@ namespace telemetry
         int32_t aecDelayMs = -1;      // AEC3's own echo delay estimate; -1 = no AEC3
         float micDelayMs = 0;         // our mic delay (inside the fixed latency)
         float refShiftMs = 0;         // how far the reference was moved earlier
-        float refBacklogMs = 0;       // echo reference backlog (smoothed)
+        float refBacklogMs = kNoBacklog;   // echo reference backlog (smoothed); kNoBacklog = not flowing (2026-12-01)
         float refTargetMs = 0;        // the backlog it aims for
         uint32_t timingCapped = 0;    // 1 = the echo came too early to line up (beyond mic delay + reference slack)
         // Version 6 (2026-11-28)
         float echoAfterRefMs = kNoEcho;   // our own measurement: the echo this long after the reference, as AEC3 gets it
         static constexpr float kNoEcho = -1000.0f;   // not measured yet this stream
+        // Any negative backlog means "not available". Same layout and version: an older tray clamps it to 0,
+        // a newer tray reading an older effect simply never sees it.
+        static constexpr float kNoBacklog = -1.0f;
     };
 
     struct Slot
@@ -64,6 +67,9 @@ namespace telemetry
 
     // Writer side (audio effect). Claim is non-RT; Publish is RT-safe.
     Slot* ClaimSlot(const wchar_t* endpointId, const wchar_t* friendlyName, const wchar_t* deviceGuid) noexcept;
+    // The slot choice of ClaimSlot on a given section at time `now` (ms): the key's own slot, else a free
+    // one, else the longest-unused stale one; nullptr if none. Exposed for the tests.
+    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now) noexcept;
     LONG64 KeyOf(const wchar_t* endpointId) noexcept;           // the slot key for an endpoint id
     bool Owns(const Slot* slot, LONG64 key) noexcept;           // the slot still belongs to that endpoint
     void Publish(Slot* slot, LONG64 key, const Values& values) noexcept;

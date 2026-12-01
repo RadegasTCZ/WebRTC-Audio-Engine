@@ -53,6 +53,11 @@ public:
     }
     double RatePpm() const noexcept { return static_cast<double>(m_ratePpb.load(std::memory_order_relaxed)) / 1000.0; }
     float BacklogSamples() const noexcept { return static_cast<float>(m_fillEma); }
+    // The backlog above means something only while the reference really flows: the last Pull delivered
+    // reference and the sync is running (2026-12-01). When the speakers stop, the estimate keeps counting
+    // time after the last write for up to 100 ms, and a resync in that window stores a made-up value
+    // (~target + 20-30 ms) that then stays until the next settle; it showed as a red echo row.
+    bool BacklogValid() const noexcept { return m_backlogValid; }
     int TargetSamples() const noexcept { return m_target; }
     bool Locked() const noexcept { return m_state == State::Running; }
     uint64_t Resyncs() const noexcept { return m_resyncs; }
@@ -94,6 +99,7 @@ private:
     double m_settleSum = 0.0;
     int m_target = kStartCap;
     double m_fillEma = 0.0;
+    bool m_backlogValid = false;   // see BacklogValid()
     std::atomic<int64_t> m_ratePpb{0};   // rate correction (from the echo slide), parts per billion
     double m_ratioPpm = 0.0;
     std::atomic<uint64_t> m_resyncs{0}, m_dry{0};  // RT writes, the timer thread reads

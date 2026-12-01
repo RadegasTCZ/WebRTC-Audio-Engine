@@ -752,7 +752,7 @@ void VoiceProcessor::ProcessBlock() noexcept
         m_meters.agcGainDb = m_settings.agcEnabled ? m_agc->LastGainDb() : 0.0f;
         m_meters.limiterDb = m_settings.limiterEnabled ? m_limPeakDb : 0.0f;
         m_meters.speech = m_speechSum / 10.0f;
-        m_meters.refBacklog = m_sync.BacklogSamples();
+        m_meters.refBacklog = m_aec && m_refRing && m_sync.BacklogValid() ? m_sync.BacklogSamples() : Meters::kNoBacklog;
         m_meters.refTarget = m_sync.TargetSamples();
         m_meters.refPpm = static_cast<float>(m_sync.RatioPpm());
         m_meters.refResyncs = m_sync.Resyncs();

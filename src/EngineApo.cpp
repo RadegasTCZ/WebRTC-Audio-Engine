@@ -449,7 +449,7 @@ STDMETHODIMP CEngineApo::LockForProcess(UINT32 u32NumInputConnections, APO_CONNE
     ResetStats();
     m_echoTimeline.Reset();
     m_delayCount = m_delayMeters = 0;
-    m_queueCount = m_queueMeters = 0;
+    m_queueCount = m_queueMeters = m_queueValidMeters = 0;
     m_queueAvgAcc = 0;
     m_ppmAcc = 0;
     m_lastTarget = 0;
@@ -648,7 +648,8 @@ STDMETHODIMP CEngineApo::UnlockForProcess()
                       m_instanceId, m_lastTarget / 48.0, m_proc.Sync().RatioPpm(), m_proc.Sync().Resyncs(), m_proc.ReferenceUnderruns(),
                       m_proc.Sync().CaptureGaps(), m_proc.Sync().PeakChunkSamples() / 48.0, m_proc.Sync().ShiftSamples() / 48.0,
                       m_proc.Sync().Shifts());
-        timeline(L"reference backlog ms", [&](int i, wchar_t (&v)[24]) { _snwprintf_s(v, _TRUNCATE, L"%.1f", m_queueAvgSteps[i] / 48.0); });
+        timeline(L"reference backlog ms", [&](int i, wchar_t (&v)[24]) {
+            if (m_queueAvgSteps[i] == INT16_MIN) wcscpy_s(v, L"."); else _snwprintf_s(v, _TRUNCATE, L"%.1f", m_queueAvgSteps[i] / 48.0); });
         timeline(L"reference sync ppm", [&](int i, wchar_t (&v)[24]) { _snwprintf_s(v, _TRUNCATE, L"%+.1f", m_queueMinSteps[i] / 10.0); });
         timeline(L"reference resyncs/blocks without reference", [&](int i, wchar_t (&v)[24]) {
             _snwprintf_s(v, _TRUNCATE, L"%d/%d", m_queueTrimSteps[i], m_queueUnderSteps[i]); });
@@ -825,7 +826,11 @@ STDMETHODIMP_(void) CEngineApo::APOProcess(UINT32 u32NumInputConnections, APO_CO
             }
             if (mt.aecDelayMs >= 0)
             {
-                m_queueAvgAcc += mt.refBacklog;
+                if (mt.refBacklog >= 0.0f)   // only while the reference flows (no made-up values after a stop)
+                {
+                    m_queueAvgAcc += mt.refBacklog;
+                    ++m_queueValidMeters;
+                }
                 m_ppmAcc += mt.refPpm;
                 m_queueMinAcc = mt.refTarget;
                 if (++m_queueMeters >= 100)   // one value per 10 s
@@ -833,7 +838,8 @@ STDMETHODIMP_(void) CEngineApo::APOProcess(UINT32 u32NumInputConnections, APO_CO
                     if (m_queueCount < kDelaySteps)
                     {
                         const uint64_t under = m_proc.ReferenceUnderruns();
-                        m_queueAvgSteps[m_queueCount] = static_cast<int16_t>(std::lround(m_queueAvgAcc / m_queueMeters));
+                        m_queueAvgSteps[m_queueCount] = m_queueValidMeters > 0
+                            ? static_cast<int16_t>(std::lround(m_queueAvgAcc / m_queueValidMeters)) : INT16_MIN;
                         m_queueMinSteps[m_queueCount] = static_cast<int16_t>(std::clamp(std::lround(m_ppmAcc / m_queueMeters * 10.0), -32767L, 32767L));
                         m_queueTrimSteps[m_queueCount] = static_cast<int32_t>(mt.refResyncs - m_lastTrimmed);
                         m_queueUnderSteps[m_queueCount] = static_cast<int32_t>(under - m_lastUnderruns);
@@ -842,7 +848,7 @@ STDMETHODIMP_(void) CEngineApo::APOProcess(UINT32 u32NumInputConnections, APO_CO
                         m_lastUnderruns = under;
                         ++m_queueCount;
                     }
-                    m_queueMeters = 0;
+                    m_queueMeters = m_queueValidMeters = 0;
                     m_queueAvgAcc = 0;
                     m_ppmAcc = 0;
                 }
@@ -858,7 +864,7 @@ STDMETHODIMP_(void) CEngineApo::APOProcess(UINT32 u32NumInputConnections, APO_CO
                 d.aecDelayMs = mt.aecDelayMs;
                 d.micDelayMs = static_cast<float>(m_proc.MicDelaySamples()) / 48.0f;
                 d.refShiftMs = static_cast<float>(m_proc.Sync().ShiftSamples()) / 48.0f;
-                d.refBacklogMs = mt.refBacklog / 48.0f;
+                d.refBacklogMs = mt.refBacklog >= 0.0f ? mt.refBacklog / 48.0f : telemetry::Values::kNoBacklog;
                 d.refTargetMs = static_cast<float>(mt.refTarget) / 48.0f;
                 d.timingCapped = m_timingCapped.load(std::memory_order_relaxed) ? 1u : 0u;
                 d.echoAfterRefMs = m_echoSeenMs.load(std::memory_order_relaxed);

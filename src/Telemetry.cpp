@@ -61,26 +61,45 @@ namespace telemetry
         Section* s = OpenSection();
         if (!s)
             return nullptr;
-        const LONG64 key = KeyOf(endpointId);
-        auto setName = [&](Slot& slot) {
-            wcsncpy_s(slot.name, friendlyName ? friendlyName : L"Microphone", _TRUNCATE);
-            wcsncpy_s(slot.device, deviceGuid ? deviceGuid : L"", _TRUNCATE);
-        };
-        for (Slot& slot : s->slots)  // same device already has a slot (another stream of it)
-            if (slot.key == key) { setName(slot); return &slot; }
-        const uint64_t now = GetTickCount64();
-        for (Slot& slot : s->slots)  // free or stale slot
+        Slot* slot = ClaimSlotIn(*s, KeyOf(endpointId), GetTickCount64());
+        if (slot)
         {
-            const LONG64 old = slot.key;
-            if ((old == 0 || now - slot.tickMs > kSlotStaleMs) && InterlockedCompareExchange64(&slot.key, key, old) == old)
-            {
-                setName(slot);
-                slot.tickMs = now;  // fresh: not stale for another device until it stops publishing
-                slot.seq &= ~1u;    // never inherit a half-finished update
-                return &slot;
-            }
+            wcsncpy_s(slot->name, friendlyName ? friendlyName : L"Microphone", _TRUNCATE);
+            wcsncpy_s(slot->device, deviceGuid ? deviceGuid : L"", _TRUNCATE);
         }
-        return nullptr;  // more than kMaxSlots active devices: no meters for this one
+        return slot;  // nullptr: more than kMaxSlots active devices, no meters for this one
+    }
+
+    Slot* ClaimSlotIn(Section& s, LONG64 key, uint64_t now) noexcept
+    {
+        // Stale = not updated for kSlotStaleMs. A tick newer than `now` (its owner published meanwhile) is fresh.
+        auto stale = [&](const Slot& slot) { const uint64_t t = slot.tickMs; return now > t && now - t > kSlotStaleMs; };
+        auto take = [&](Slot& slot) {
+            slot.tickMs = now;  // fresh: not stale for another device until it stops publishing
+            slot.seq &= ~1u;    // never inherit a half-finished update
+            return &slot;
+        };
+        for (Slot& slot : s.slots)  // same device already has a slot (another stream of it)
+            if (slot.key == key) return &slot;
+        // A free slot first, only then a stale one (2026-12-01): taking the first stale slot in index order
+        // could take the slot of a microphone that is merely paused while free slots were left, and that
+        // microphone then had no meters after it resumed (a false "recorded without the effect" in the tray).
+        for (Slot& slot : s.slots)
+            if (slot.key == 0 && InterlockedCompareExchange64(&slot.key, key, 0) == 0)
+                return take(slot);
+        for (int attempt = 0; attempt < kMaxSlots; ++attempt)   // the longest unused stale slot
+        {
+            Slot* oldest = nullptr;
+            for (Slot& slot : s.slots)
+                if (slot.key != 0 && stale(slot) && (!oldest || slot.tickMs < oldest->tickMs))
+                    oldest = &slot;
+            if (!oldest)
+                return nullptr;
+            const LONG64 old = oldest->key;
+            if (old != 0 && stale(*oldest) && InterlockedCompareExchange64(&oldest->key, key, old) == old)
+                return take(*oldest);
+        }
+        return nullptr;
     }
 
     // Several streams of one microphone share its slot: a writer takes the slot by moving seq from even

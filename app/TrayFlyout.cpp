@@ -183,7 +183,8 @@ namespace
         // - an echo too early to line up.
         const float target = Sane(g_live.refTargetMs, 0.0f, 999.0f);
         if (g_recording && g_live.aecRunning &&
-            (target > 60.0f || Sane(g_live.refBacklogMs, 0.0f, 999.0f) > target + 20.0f || g_live.timingCapped))
+            (target > 60.0f || (g_live.refBacklogMs >= 0.0f && Sane(g_live.refBacklogMs, 0.0f, 999.0f) > target + 20.0f) ||
+             g_live.timingCapped))   // a negative backlog = the reference is not flowing (2026-12-01)
             g_syncAlertUntil = now + 2000;
 
         const bool playing = g_recording && g_live.aecRunning && g_live.referenceDbfs >= -70.0f;
