@@ -37,7 +37,7 @@ namespace telemetry
         float refShiftMs = 0;         // how far the reference was moved earlier
         float refBacklogMs = kNoBacklog;   // echo reference backlog (smoothed); kNoBacklog = not flowing (2026-12-01)
         float refTargetMs = 0;        // the backlog it aims for
-        uint32_t timingCapped = 0;    // 1 = the echo came too early to line up (beyond mic delay + reference slack)
+        uint32_t timingCapped = 0;    // 1 = the echo came too early to line up (ends below 8 ms even with the full mic delay and reference slack)
         // Version 6 (2026-11-28)
         float echoAfterRefMs = kNoEcho;   // our own measurement: the echo this long after the reference, as AEC3 gets it
         static constexpr float kNoEcho = -1000.0f;   // not measured yet this stream

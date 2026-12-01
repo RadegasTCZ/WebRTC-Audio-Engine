@@ -152,7 +152,7 @@ private:
     // Touched only by the timer callback; read after StopTimingTimer.
     int m_timingMeasured = 0, m_timingValid = 0, m_timingOutOfRange = 0, m_timingChanges = 0;
     bool m_timingAgreedLogged = false;
-    std::atomic<bool> m_timingCapped{false};   // the last agreed timing was out of reach (not remembered); timer writes, RT reads
+    std::atomic<bool> m_timingCapped{false};   // the last agreed timing was out of reach: the echo ends below kFloorMs (not remembered); timer writes, RT reads
     EchoTimingResult m_timingLast{};
     std::atomic<float> m_echoSeenMs{telemetry::Values::kNoEcho};   // last clear measurement; timer writes, RT reads
     std::atomic<int> m_latencyLogged{0};  // GetLatency calls logged this stream (any thread)

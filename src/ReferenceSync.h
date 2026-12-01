@@ -68,7 +68,7 @@ public:
     // shortened instead of (or before) delaying the microphone: the controller asks for a total shift and the
     // real-time side trims the queue in one step, never below the jitter floor. The shift survives re-settles.
     void SetInitialShift(int samples) noexcept { m_shiftReq.store(std::max(0, samples), std::memory_order_relaxed); }   // after Reset
-    // + = move the reference earlier, - = give some of the shift back (the backlog is refilled to match).
+    // + = move the reference earlier, - = give some of the shift back (the backlog is refilled by that amount).
     void RequestShift(int deltaSamples) noexcept
     {
         int cur = m_shiftReq.load(std::memory_order_relaxed);
@@ -109,6 +109,7 @@ private:
     int64_t m_lastPullTicks = 0;
     int m_settledTarget = kStartCap;   // the target set at the last settle (dry bumps are limited from it)
     bool m_refilling = false;  // below the target: output silence until it is reached
+    double m_refillTo = 0.0;   // > 0: this fill follows a give-back and ends at this backlog instead of the target
     std::atomic<uint64_t> m_captureGaps{0};
     std::atomic<int> m_peakChunk{0};
     int m_floor = 0;           // smallest safe target (write chunk + block + look-ahead + 5 ms), set at settle

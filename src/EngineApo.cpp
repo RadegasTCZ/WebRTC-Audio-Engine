@@ -166,6 +166,29 @@ namespace
             RegCloseKey(key);
         }
     }
+
+    // The reference rate alone, for a stream whose timing is not remembered (capped): the rate is a property
+    // of the playback path and does not depend on reaching the margin. Without it every such stream started
+    // at 0 ppm again and let the echo slide for its first minute (full review 2026-12-01). The remembered
+    // delay and shift are left as they are.
+    void RememberRate(const wchar_t* device, double ratePpm) noexcept
+    {
+        if (!device || !*device) return;
+        AcquireSRWLockExclusive(&g_rememberedLock);
+        // Only an entry that exists: a new one would hide the delay and shift kept in the registry.
+        for (auto& r : g_remembered)
+            if (r.device[0] && _wcsicmp(r.device, device) == 0) { r.ratePpm = ratePpm; break; }
+        ReleaseSRWLockExclusive(&g_rememberedLock);
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kTimingKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
+        {
+            wchar_t rateName[80];
+            _snwprintf_s(rateName, _TRUNCATE, L"%s.rate", device);
+            const DWORD r = static_cast<DWORD>(static_cast<int32_t>(std::lround(ratePpm * 10.0)));
+            RegSetValueExW(key, rateName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&r), sizeof(r));
+            RegCloseKey(key);
+        }
+    }
 }
 
 CEngineApo::CEngineApo(IUnknown* outer) noexcept
@@ -580,8 +603,10 @@ STDMETHODIMP CEngineApo::UnlockForProcess()
     if (timing)
     {
         const int delay = m_proc.MicDelaySamples();
-        // Not a delay pinned at the 25 ms cap: the echo was out of reach, so the value is wrong (2026-11-28:
-        // a broken stream's 25 ms carried into the next streams). Also a 0: never keep a stale delay.
+        // Not when the echo was out of reach (capped: it ends below the floor even with everything used): the
+        // value is wrong then (2026-11-28: a broken stream's 25 ms carried into the next streams). A timing that
+        // is merely short of the margin but above the floor is kept: AEC3 works with it (full review
+        // 2026-12-01). Also a 0: never keep a stale delay.
         const bool keep = m_timingAgreedLogged && !m_timingCapped;
         if (keep)
             RememberDelay(m_deviceGuid, delay, m_proc.Sync().RatePpm(), m_proc.Sync().ShiftSamples());   // the shift really applied
@@ -752,13 +777,21 @@ void CEngineApo::OnTimingTick() noexcept
     }
     if (ev.decision.agreedNow)
         m_timingCapped = ev.decision.capped;
+    // Capped = out of reach (the echo ends below the floor: alert, not remembered). The full mic delay that
+    // still ends short of the margin but above the floor is said too, without the alert: it works, with less
+    // spare room (full review 2026-12-01).
+    wchar_t reach[112] = L"";
+    if (ev.decision.agreedNow && ev.decision.capped)
+        _snwprintf_s(reach, _TRUNCATE, L" (CAPPED: out of reach, the echo ends %+.1f ms after the reference)", ev.decision.echoEndMs);
+    else if (ev.decision.agreedNow && ev.delaySamples >= EchoTimingController::kMaxDelaySamples &&
+             ev.decision.echoEndMs < EchoTimingController::kMarginMs - 1.0f)
+        _snwprintf_s(reach, _TRUNCATE, L" (short of the margin: the echo ends %+.1f ms after the reference)", ev.decision.echoEndMs);
     if (ev.decision.change)
     {
         ++m_timingChanges;
         apolog::Write(L"[%s #%ld] echo timing: echo %+.2f ms vs reference (quality %.0f) -> reference moved %+.1f ms "
                       L"(total %.1f earlier), mic delayed %.1f ms%s", SlotName(), m_instanceId, ev.decision.rawOffsetMs, ev.result.quality,
-                      ev.decision.refShiftSamples / 48.0, ev.refShiftSamples / 48.0, ev.decision.delaySamples / 48.0,
-                      ev.decision.capped ? L" (CAPPED: beyond the 25 ms mic delay and the reference slack)" : L"");
+                      ev.decision.refShiftSamples / 48.0, ev.refShiftSamples / 48.0, ev.decision.delaySamples / 48.0, reach);
         if (!ev.decision.capped)
             RememberDelay(m_deviceGuid, ev.decision.delaySamples, ev.ratePpm, ev.refShiftSamples);
         m_timingAgreedLogged = true;
@@ -767,15 +800,18 @@ void CEngineApo::OnTimingTick() noexcept
     {
         apolog::Write(L"[%s #%ld] echo timing: echo slides %+.2f ms per minute (%+.1f ppm) -> reference rate %+.1f ppm", SlotName(),
                       m_instanceId, ev.slidePpm * 0.06, ev.slidePpm, ev.ratePpm);
+        // The rate is stored whenever it changes; the delay and shift only with a timing worth keeping.
         if (!m_timingCapped)
             RememberDelay(m_deviceGuid, ev.delaySamples, ev.ratePpm, ev.refShiftSamples);
+        else
+            RememberRate(m_deviceGuid, ev.ratePpm);
     }
     if (!ev.decision.change && ev.agreed && !m_timingAgreedLogged)
     {
         m_timingAgreedLogged = true;
-        apolog::Write(L"[%s #%ld] echo timing: echo %+.2f ms vs reference (quality %.0f) -> mic delay %.1f ms %s", SlotName(),
+        apolog::Write(L"[%s #%ld] echo timing: echo %+.2f ms vs reference (quality %.0f) -> mic delay %.1f ms %s%s", SlotName(),
                       m_instanceId, ev.decision.rawOffsetMs, ev.result.quality, ev.delaySamples / 48.0,
-                      ev.decision.capped ? L"stays (CAPPED: the echo is out of reach)" : L"is right, no change");
+                      reach[0] ? L"stays" : L"is right, no change", reach);
     }
 }
 

@@ -169,7 +169,10 @@ namespace telemetry
                 {
                     const uint32_t s1 = slot.seq;
                     if (s1 & 1u)
+                    {
+                        YieldProcessor();   // a write in progress: give it a moment (full review 2026-12-01)
                         continue;
+                    }
                     std::atomic_thread_fence(std::memory_order_acquire);
                     Device d{};
                     std::memcpy(d.name, slot.name, sizeof(d.name));

@@ -201,6 +201,7 @@ void EchoTimingController::Reset(int currentDelaySamples) noexcept
     m_settle = 0;
     m_count = 0;
     m_agreed = false;
+    m_capped = false;
     m_lastRaw = 0.0f;
 }
 
@@ -248,13 +249,22 @@ EchoTimingController::Decision EchoTimingController::OnResult(const EchoTimingRe
         deltaMs = 0.0f;
     const int shift = static_cast<int>(std::lround(deltaMs * 48.0f));
     float neededMs = std::max(0.0f, totalMs - shiftNowMs - static_cast<float>(shift) / 48.0f);
-    if (neededMs > kMaxDelayMs)
-    {
-        d.capped = neededMs > kMaxDelayMs + 0.5f;
+    const bool beyond = neededMs > kMaxDelayMs;   // the margin is not reached even with the reference moved
+    if (beyond)
         neededMs = kMaxDelayMs;
-    }
     const int needed = static_cast<int>(std::lround(neededMs * 48.0f));
-    if (shift == 0 && std::abs(needed - m_delay) < static_cast<int>(kChangeMs * 48.0f))
+    // A small move is not worth a change, except on the way to the full delay when the margin is beyond reach:
+    // there every millisecond counts, and the value cannot wander (it is the limit).
+    const bool change = shift != 0 ||
+                        (beyond ? needed != m_delay : std::abs(needed - m_delay) >= static_cast<int>(kChangeMs * 48.0f));
+    // Where the echo ends with what is decided here (the reference move and the mic delay in effect after it).
+    // Capped = out of reach: below the floor. Short of the margin but above the floor is not capped: AEC3
+    // works there, so the timing is kept and remembered (full review 2026-12-01). Once set, the flag ends only
+    // kFloorHystMs above the floor, so a microphone that sits on the limit does not flip it.
+    d.echoEndMs = agreed + static_cast<float>(shift + (change ? needed : m_delay)) / 48.0f;
+    m_capped = d.echoEndMs < (m_capped ? kFloorMs + kFloorHystMs : kFloorMs);
+    d.capped = m_capped;
+    if (!change)
         return d;
     d.refShiftSamples = shift;
 

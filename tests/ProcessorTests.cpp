@@ -242,6 +242,277 @@ static void TestSlotClaim()
     EXPECT(telemetry::ClaimSlotIn(*sec, 1001, now + 3100) == &sl[3], "a claim that never published stays protected for good");
 }
 
+// A lockstep simulation as in [20]: the reference content runs `ppm` fast and arrives one chunk per capture
+// block (the surplus as an extra chunk); the mic hears the sound `hearMs` after it played. Echo timing ticks
+// every second.
+struct TimingRun
+{
+    double ratePpm = 0, removedDb = 0;
+    int shift = 0, shiftRequested = 0, micDelay = 0, target = 0;
+    int changes = 0, shiftMoves = 0, agreements = 0, cappedAgreements = 0, firstRateAt = 0;
+    bool cappedAtEnd = false;
+    float lowestEchoMs = 1e9f;   // lowest clear measurement after the first 30 s
+};
+
+static TimingRun RunTiming(double ppm, int hearMs, int seconds, int initialShift = 0, int initialDelay = 0)
+{
+    Settings st{};
+    st.nsEnabled = 0; st.hpfEnabled = 0; st.lpfEnabled = 0; st.limiterEnabled = 0;
+    const double rate = 1.0 + ppm * 1e-6;
+    const int nCap = 48000 * seconds;
+    const int nPlay = static_cast<int>(nCap * rate) + 48000;
+    std::mt19937 rng(17);
+    std::normal_distribution<float> g(0.0f, 0.1f);
+    std::vector<float> played(static_cast<size_t>(nPlay));
+    for (int i = 0; i < nPlay; ++i) played[i] = ((i / 24000) % 5 < 3) ? g(rng) : 0.0f;
+    ReferenceRing ring;
+    ring.Init(48000);
+    auto vp = std::make_unique<VoiceProcessor>();
+    vp->SetReference(&ring);
+    vp->SetEchoTimingSetup(true, initialDelay, 0.0, initialShift);
+    vp->Prepare(kCh, 48000, st);
+    std::vector<float> mic(480 * kCh), y(480 * kCh);
+    TimingRun r;
+    int nextChunk = 0;
+    float lp = 0;
+    double echoSq = 0, outSq = 0;
+    for (int b = 0; b < nCap / 480; ++b)
+    {
+        const int64_t now = static_cast<int64_t>(b + 1) * 480;
+        const int due = static_cast<int>(static_cast<double>(now) * rate / 480.0);
+        for (int k = 0; k < 2 && nextChunk < due; ++k)
+        {
+            ring.Write(played.data() + static_cast<size_t>(nextChunk) * 480, 480, now);
+            ++nextChunk;
+        }
+        for (int i = 0; i < 480; ++i)
+        {
+            const double tPlay = (static_cast<double>(b) * 480 + i - hearMs * 48) * rate;
+            const float v = tPlay >= 0 ? played[static_cast<size_t>(tPlay)] : 0.0f;
+            lp += 0.3f * (v - lp);
+            for (int c = 0; c < kCh; ++c) mic[static_cast<size_t>(i) * kCh + c] = 0.5f * lp;
+        }
+        vp->SetClock(now, 48000);
+        vp->Process(mic.data(), y.data(), 480, st);
+        if (b % 100 == 99)
+        {
+            const auto ev = vp->EchoTimingTick();
+            if (ev.rateChanged)
+            {
+                if (!r.firstRateAt) r.firstRateAt = (b + 1) / 100;
+                std::printf("      %3d s: echo slides %+.1f ppm -> rate %+.1f ppm\n", (b + 1) / 100, ev.slidePpm, ev.ratePpm);
+            }
+            if (ev.decision.agreedNow)
+            {
+                ++r.agreements;
+                r.cappedAgreements += ev.decision.capped;
+                r.cappedAtEnd = ev.decision.capped;
+            }
+            if (ev.result.valid && b >= 3000) r.lowestEchoMs = std::min(r.lowestEchoMs, ev.result.offsetMs);
+            if (ev.decision.change)
+            {
+                ++r.changes;
+                r.shiftMoves += ev.decision.refShiftSamples != 0;
+                std::printf("      %3d s: echo %+.1f ms -> reference moved %+.1f ms (total %.1f), mic delay %.1f ms%s\n", (b + 1) / 100,
+                            ev.decision.rawOffsetMs, ev.decision.refShiftSamples / 48.0, ev.refShiftSamples / 48.0,
+                            ev.decision.delaySamples / 48.0, ev.decision.capped ? " CAPPED" : "");
+            }
+        }
+        if (b >= (seconds - 60) * 100)   // the last minute
+            for (int i = 0; i < 480; ++i)
+            {
+                echoSq += static_cast<double>(mic[static_cast<size_t>(i) * kCh]) * mic[static_cast<size_t>(i) * kCh];
+                outSq += static_cast<double>(y[static_cast<size_t>(i) * kCh]) * y[static_cast<size_t>(i) * kCh];
+            }
+    }
+    r.ratePpm = vp->Sync().RatePpm();
+    r.removedDb = 10.0 * std::log10((echoSq + 1e-20) / (outSq + 1e-20));
+    r.shift = vp->Sync().ShiftSamples();
+    r.shiftRequested = vp->Sync().RequestedShiftSamples();
+    r.micDelay = vp->MicDelaySamples();
+    r.target = vp->Sync().TargetSamples();
+    std::printf("    %+.0f ppm, heard after %d ms: rate %+.1f ppm (first change at %d s; 0 = none), reference moved %.1f ms in %d step(s), mic delay %.1f ms, "
+                "%d of %d agreements capped, lowest echo %+.1f ms, last minute %.1f dB\n", ppm, hearMs, r.ratePpm, r.firstRateAt,
+                r.shift / 48.0, r.shiftMoves, r.micDelay / 48.0, r.cappedAgreements, r.agreements, r.lowestEchoMs, r.removedDb);
+    return r;
+}
+
+static void TestSlideBeyondMicDelay()
+{
+    std::printf("echo timing: the echo slides while the reference shift is in play (full review 2026-12-01)\n");
+    // The microphone needs 26 / 32 ms, more than the 25 ms mic delay, so the rest goes to the reference; the
+    // reference content runs +60 ppm fast and nothing is remembered yet. Every reference move used to clear
+    // the slide points: the reference moved 1 ms every 17 s, the slide was first measured after the 14 ms of
+    // slack were gone (at 233 s / 133 s), and the stream ended capped with nothing remembered.
+    struct Case { int hearMs; double beyondMs; };
+    for (const Case c : {Case{18, 1.1}, Case{12, 7.1}})
+    {
+        const TimingRun r = RunTiming(60.0, c.hearMs, 200);
+        EXPECT(r.firstRateAt > 0 && r.firstRateAt <= 45, "the slide was first learnt at %d s, expected within 45 s", r.firstRateAt);
+        EXPECT(std::fabs(r.ratePpm - 60.0) < 5.0, "rate settled at %.1f ppm, expected 60", r.ratePpm);
+        EXPECT(r.cappedAgreements == 0, "%d of %d agreements capped", r.cappedAgreements, r.agreements);
+        // What the slide costs until it is learnt (about 2 ms at 60 ppm) is all the reference may give on top.
+        EXPECT(r.shift / 48.0 <= c.beyondMs + 4.0, "the reference moved %.1f ms, only %.1f ms are beyond the mic delay", r.shift / 48.0, c.beyondMs);
+        EXPECT(r.lowestEchoMs >= 12.0f, "the echo came down to %+.1f ms after the reference", r.lowestEchoMs);
+        EXPECT(r.removedDb > 30.0, "only %.1f dB echo removed", r.removedDb);
+    }
+}
+
+static void TestCappedFloor()
+{
+    std::printf("echo timing: capped only below the 8 ms floor, with hysteresis (full review 2026-12-01)\n");
+    // The controller alone. `raw0` = where the echo sits with nothing corrected; the reference can give 14 ms.
+    const int kSlack = 14 * 48;
+    int shiftNow = 0;
+    auto agree = [&](EchoTimingController& c, float raw0) {
+        EchoTimingController::Decision d;
+        // 3 results of this value after up to 4 settle ticks (fewer could still agree with the previous value:
+        // the steps below are smaller than the 1 ms agreement spread).
+        for (int i = 0, fed = 0; i < 12 && !(d.agreedNow && fed >= 3); ++i)
+        {
+            if (!c.Settling()) ++fed;
+            EchoTimingResult res;
+            res.valid = true;
+            res.offsetMs = raw0 + static_cast<float>(shiftNow + c.Delay()) / 48.0f;
+            d = c.OnResult(res, kSlack - shiftNow, shiftNow);
+            shiftNow += d.refShiftSamples;
+        }
+        return d;
+    };
+    {
+        // 26 ms early: 40 ms needed, 39 in reach. The echo ends at +13 ms: short of the margin, not capped.
+        EchoTimingController c;
+        c.Reset(0);
+        shiftNow = 0;
+        auto d = agree(c, -26.0f);
+        EXPECT(d.change && d.refShiftSamples == kSlack && d.delaySamples == EchoTimingController::kMaxDelaySamples,
+               "26 ms early: reference %+.1f ms, mic delay %.1f ms, expected +14 and 25", d.refShiftSamples / 48.0, d.delaySamples / 48.0);
+        EXPECT(!d.capped && std::fabs(d.echoEndMs - 13.0f) < 0.1f, "26 ms early: capped %d, echo ends %+.1f ms (expected +13, not capped)", d.capped, d.echoEndMs);
+        d = agree(c, -26.0f);
+        EXPECT(d.agreedNow && !d.change && !d.capped && std::fabs(d.echoEndMs - 13.0f) < 0.1f,
+               "26 ms early, next agreement: change %d capped %d, echo ends %+.1f ms", d.change, d.capped, d.echoEndMs);
+        // The limit and its hysteresis: capped below +8 ms, and then until the echo ends at +9 ms or later.
+        d = agree(c, -30.5f);
+        EXPECT(!d.capped, "echo ends %+.1f ms: capped above the floor", d.echoEndMs);
+        d = agree(c, -31.2f);
+        EXPECT(d.capped && d.echoEndMs < EchoTimingController::kFloorMs, "echo ends %+.1f ms: not capped below the floor", d.echoEndMs);
+        d = agree(c, -30.5f);
+        EXPECT(d.capped, "echo ends %+.1f ms: the flag flipped back inside the hysteresis", d.echoEndMs);
+        d = agree(c, -29.9f);
+        EXPECT(!d.capped, "echo ends %+.1f ms: still capped a full ms above the floor", d.echoEndMs);
+        d = agree(c, -30.5f);
+        EXPECT(!d.capped, "echo ends %+.1f ms: capped again above the floor", d.echoEndMs);
+    }
+    {
+        // Far out of reach: capped at the first agreement, everything used.
+        EchoTimingController c;
+        c.Reset(0);
+        shiftNow = 0;
+        const auto d = agree(c, -40.0f);
+        EXPECT(d.capped && d.change && d.refShiftSamples == kSlack && d.delaySamples == EchoTimingController::kMaxDelaySamples,
+               "40 ms early: capped %d, reference %+.1f ms, mic delay %.1f ms", d.capped, d.refShiftSamples / 48.0, d.delaySamples / 48.0);
+    }
+    {
+        // Beyond the margin's reach with the mic delay not yet at its limit (a remembered 23 ms): the last
+        // 2 ms are used although they are less than a normal change, and they decide about the flag.
+        EchoTimingController c;
+        c.Reset(23 * 48);
+        shiftNow = kSlack;
+        const auto d = agree(c, -30.5f);
+        EXPECT(d.change && d.delaySamples == EchoTimingController::kMaxDelaySamples && !d.capped && std::fabs(d.echoEndMs - 8.5f) < 0.1f,
+               "remembered 23 ms: change %d, mic delay %.1f ms, capped %d, echo ends %+.1f ms (expected 25 ms, +8.5, not capped)",
+               d.change, d.delaySamples / 48.0, d.capped, d.echoEndMs);
+    }
+    {
+        // In reach: the margin is met exactly and the usual 3 ms rule for small changes still holds.
+        EchoTimingController c;
+        c.Reset(0);
+        shiftNow = 0;
+        auto d = agree(c, -4.0f);
+        EXPECT(d.change && d.delaySamples == 18 * 48 && d.refShiftSamples == 0 && !d.capped && std::fabs(d.echoEndMs - 14.0f) < 0.1f,
+               "4 ms early: mic delay %.1f ms, echo ends %+.1f ms", d.delaySamples / 48.0, d.echoEndMs);
+        d = agree(c, -6.0f);
+        EXPECT(d.agreedNow && !d.change && !d.capped && std::fabs(d.echoEndMs - 12.0f) < 0.1f, "2 ms earlier: change %d, echo ends %+.1f ms", d.change, d.echoEndMs);
+    }
+
+    // The whole engine: the echo 26 ms before the reference, no slide. It was capped (alert, nothing remembered)
+    // with the echo at +13 ms and 59 dB removed.
+    const TimingRun r = RunTiming(0.0, 4, 120);
+    EXPECT(r.shift == kSlack && r.micDelay == EchoTimingController::kMaxDelaySamples, "reference moved %.1f ms, mic delay %.1f ms, expected 14 and 25",
+           r.shift / 48.0, r.micDelay / 48.0);
+    EXPECT(r.agreements > 60 && r.cappedAgreements == 0, "%d of %d agreements capped", r.cappedAgreements, r.agreements);
+    EXPECT(r.lowestEchoMs >= 12.5f && r.lowestEchoMs <= 13.5f, "the echo sits %+.1f ms after the reference, expected about +13", r.lowestEchoMs);
+    EXPECT(r.changes == 1, "%d changes, expected 1", r.changes);
+    EXPECT(r.removedDb > 30.0, "only %.1f dB echo removed", r.removedDb);
+}
+
+static void TestGiveBackAmount()
+{
+    std::printf("reference sync: a give-back moves the reference by its amount, wherever the backlog sits (full review 2026-12-01)\n");
+    // The refill after a give-back went up to the TARGET. Inside the band the backlog may sit below the target,
+    // and all of that distance was added to the move: 3.0 ms asked, 6.4 ms moved, the echo 3.4 ms short of the
+    // margin, and the same shift taken again 7 s later.
+    // The reference is a ramp (each sample is its own index), so the output shows which sample is read, and
+    // capture index - output = how old the reference is at that moment, in samples.
+    for (const int below : {163, 0, -163})   // the backlog this far below the target at the give-back
+    {
+        ReferenceRing ring;
+        ring.Init(48000);
+        auto sync = std::make_unique<ReferenceSync>();
+        sync->SetInitialShift(14 * 48);
+        std::vector<float> chunk(480), out(480);
+        int64_t written = 0;
+        int b = 0;
+        auto run = [&](int blocks) {   // the mean age of the reference over these blocks
+            double sum = 0;
+            int n = 0;
+            for (int k = 0; k < blocks; ++k, ++b)
+            {
+                const int64_t now = static_cast<int64_t>(b + 1) * 480;
+                for (int i = 0; i < 480; ++i) chunk[i] = static_cast<float>(written + i);
+                written += 480;
+                ring.Write(chunk.data(), 480, now);
+                if (sync->Pull(ring, out.data(), 480, now, 48000))
+                {
+                    sum += static_cast<double>(static_cast<int64_t>(b) * 480 + 240) - out[240];
+                    ++n;
+                }
+            }
+            return n ? sum / n : -1e9;
+        };
+        run(300);   // settled and running, the backlog on its target
+        const double ageSettled = run(50);
+        // Read 1000 ppm fast or slow for 3.4 s: the backlog ends 3.4 ms below or above the target, inside the band.
+        if (below != 0)
+        {
+            sync->SetRatePpm(below > 0 ? 1000.0 : -1000.0);
+            run(340);
+            sync->SetRatePpm(0.0);
+        }
+        run(600);   // the meter value settles (2 s smoothing)
+        const double ageBefore = run(50);
+        const int targetBefore = sync->TargetSamples();
+        const float meterBefore = sync->BacklogSamples() - static_cast<float>(targetBefore);
+        EXPECT(std::fabs((ageSettled - ageBefore) - below) < 8.0, "the backlog sits %.0f samples below the target, the test wants %d",
+               ageSettled - ageBefore, below);
+        const uint64_t resyncs = sync->Resyncs();
+        sync->RequestShift(-144);   // give 3 ms back
+        run(20);
+        EXPECT(sync->ShiftSamples() == 14 * 48 - 144 && sync->TargetSamples() == targetBefore + 144,
+               "shift %.1f ms, target %+.1f ms after the give-back, expected 11.0 and +3.0", sync->ShiftSamples() / 48.0,
+               (sync->TargetSamples() - targetBefore) / 48.0);
+        const double ageAfter = run(50);
+        run(600);
+        const float meterAfter = sync->BacklogSamples() - static_cast<float>(sync->TargetSamples());
+        std::printf("    backlog %+.1f ms against the target: 3.0 ms given back, the reference moved %.2f ms; meter %+.1f -> %+.1f ms against the target\n",
+                    -below / 48.0, (ageAfter - ageBefore) / 48.0, meterBefore / 48.0, meterAfter / 48.0);
+        EXPECT(std::fabs((ageAfter - ageBefore) - 144.0) <= 3.0, "the reference moved %.1f samples, 144 were given back", ageAfter - ageBefore);
+        // Target and meter keep their place against the real backlog (the band and the meters stay honest).
+        EXPECT(std::fabs(meterAfter - meterBefore) < 24.0f, "the meter moved from %+.1f to %+.1f ms against the target", meterBefore / 48.0, meterAfter / 48.0);
+        EXPECT(sync->Resyncs() == resyncs, "the give-back caused %llu resync(s)", static_cast<unsigned long long>(sync->Resyncs() - resyncs));
+    }
+}
+
 int main()
 {
     const int frames = 48000 * 4;
@@ -1395,6 +1666,10 @@ int main()
         EXPECT(removed > 30.0, "only %.1f dB echo removed", removed);
         EXPECT(vp.LatencyFrames() == kLat, "latency %d, expected the fixed %d", vp.LatencyFrames(), kLat);
     }
+
+    TestSlideBeyondMicDelay();
+    TestCappedFloor();
+    TestGiveBackAmount();
 
     std::printf(g_failures == 0 ? "ALL PASSED\n" : "%d FAILURE(S)\n", g_failures);
     return g_failures == 0 ? 0 : 1;

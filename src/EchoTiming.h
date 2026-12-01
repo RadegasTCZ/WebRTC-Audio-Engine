@@ -86,6 +86,13 @@ public:
     // device whose reference runs fast), so the margin is one packet + AEC3's 2 ms + 2 ms for slow drift
     // (2026-11-28: with 8 ms a single packet put the echo before the reference for ~5 s).
     static constexpr float kMarginMs = 14.0f;
+    // The margin is the target. "Capped" (the tray's echo alert, nothing remembered) is a different question:
+    // is the echo out of reach? It is only when even the full mic delay and the reference slack leave it less
+    // than this far after the reference. In between the timing is merely short of its spare room: AEC3 works,
+    // so it is kept and remembered (full review 2026-12-01: a miss of 0.5 ms raised the alert with the echo at
+    // +13 ms and 59 dB removed, on microphones that were fine with the 8 ms margin before).
+    static constexpr float kFloorMs = 8.0f;
+    static constexpr float kFloorHystMs = 1.0f;   // capped ends only this far above the floor (no flipping on the limit)
     static constexpr float kMaxDelayMs = 25.0f;     // fits the fixed 50 ms latency budget
     static constexpr float kAgreeMs = 1.0f;       // 3 results within this spread
     static constexpr int kAgreeCount = 3;
@@ -98,8 +105,9 @@ public:
         bool change = false;
         int delaySamples = 0;      // the new delay (when change)
         float rawOffsetMs = 0.0f;  // echo vs reference without our delay (the agreed value)
-        bool capped = false;       // the delay needed was more than kMaxDelayMs
-        bool agreedNow = false;    // this result completed an agreement (rawOffsetMs / capped are valid)
+        bool capped = false;       // out of reach: the echo ends below kFloorMs even with everything used
+        bool agreedNow = false;    // this result completed an agreement (rawOffsetMs / capped / echoEndMs are valid)
+        float echoEndMs = 0.0f;    // where the echo ends after this decision (kMarginMs when all is in reach)
         int refShiftSamples = 0;   // change of the reference shift now: + = earlier (shorter backlog), - = give it back
     };
 
@@ -121,6 +129,7 @@ private:
     float m_recent[kAgreeCount]{};
     int m_count = 0;
     bool m_agreed = false;
+    bool m_capped = false;   // the flag of the last agreement (kept for its hysteresis)
     float m_lastRaw = 0.0f;
 };
 
