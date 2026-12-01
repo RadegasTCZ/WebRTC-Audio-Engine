@@ -3,7 +3,6 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 #include "../src/Telemetry.h"
@@ -14,7 +13,10 @@
 // - every pass: the Active audio sessions of each watched microphone (the system-sounds session excluded)
 //   and the effect's telemetry;
 // - the watched set (active capture endpoints with "WebRTC Audio Engine" selected) every 10 s, after any
-//   error, and on Poke() (e.g. when a window opens).
+//   error, on Poke() (e.g. when a window opens), and as soon as a microphone is in use without telemetry
+//   (before the tray calls it a bypass: the effect may just have been switched off for it). Each rebuild
+//   connects to the sessions afresh, so a connection left from before an audio service restart cannot
+//   report sessions that no longer exist.
 // It never reads which app a session belongs to: no process id, name, icon or session identifier.
 // Research and timings: docs\round3\research-bypass-detection.md (outside the repo).
 namespace sessionwatch
@@ -33,8 +35,9 @@ namespace sessionwatch
         int slotCount = 0;         // fresh telemetry slots (any microphone)
     };
     // Called on the worker thread after each pass; returns how long to wait before the next one (ms). The
-    // callback must be thread-safe towards the UI (post a message, guard shared data).
-    using PassFn = std::function<DWORD(const Sample&)>;
+    // callback must be thread-safe towards the UI (post a message, guard shared data). A plain function: a
+    // worker abandoned at exit (stuck in an audio call) may still call it after static destructors ran.
+    using PassFn = DWORD (*)(const Sample&);
 
     bool Start(PassFn onPass);   // false if the thread could not start
     void Poke();                 // a pass now, with a fresh watched set

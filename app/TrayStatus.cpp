@@ -160,11 +160,12 @@ namespace traystatus
             LogChanges(changes, mics);
             if (changed)
                 PostMessageW(g_window, g_message, 0, 0);
-            // 250 ms while anything is recording or a state is on (on/off delays run), else 1 s.
+            // 250 ms while anything is recording or a state is on (on/off delays run), else 750 ms: a bypass then
+            // shows within 3 s of its start (first seen <= 0.75 s, on-delay 2 s, next pass <= 0.25 s).
             for (const auto& m : mics)
                 if (m.inUse || m.state != State::Idle)
                     return 250;
-            return 1000;
+            return 750;
         }
     }
 

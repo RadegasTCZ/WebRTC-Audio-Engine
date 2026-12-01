@@ -18,12 +18,13 @@ namespace
     HANDLE g_thread = nullptr;
     HANDLE g_wake = nullptr;                 // auto-reset: Poke or Stop
     std::atomic<bool> g_stop{false}, g_refresh{true};
-    sessionwatch::PassFn g_onPass;
+    std::atomic<sessionwatch::PassFn> g_onPass{nullptr};
 
     struct Watched
     {
         std::wstring guid, name;
         IAudioSessionManager2* mgr = nullptr;
+        HRESULT activated = S_OK;   // why mgr is missing
     };
 
     void Release(std::vector<Watched>& set)
@@ -44,8 +45,9 @@ namespace
         return s.empty() ? L"Microphone" : s;
     }
 
-    // The active capture endpoints with our pack selected, each with its session manager. Keeps the managers
-    // of microphones that stay (no gap in their counts). Returns the HRESULT of the enumeration.
+    // The active capture endpoints with our pack selected, each with a session manager activated afresh (a
+    // manager kept from before an audio service restart could keep reporting sessions that are gone, or fail
+    // for good; 2026-12-01 review). Returns the HRESULT of the enumeration; on a failure the old set stays.
     HRESULT BuildSet(std::vector<Watched>& set)
     {
         IMMDeviceEnumerator* en = nullptr;
@@ -59,8 +61,8 @@ namespace
         if (SUCCEEDED(hr))
         {
             UINT n = 0;
-            col->GetCount(&n);
-            for (UINT i = 0; i < n; ++i)
+            hr = col->GetCount(&n);
+            for (UINT i = 0; SUCCEEDED(hr) && i < n; ++i)
             {
                 IMMDevice* dev = nullptr;
                 IPropertyStore* ps = nullptr;
@@ -69,11 +71,9 @@ namespace
                     app::UsesOurPack(ps))
                 {
                     Watched w{app::EndpointGuid(id), FriendlyName(ps)};
-                    for (Watched& old : set)   // keep a working manager
-                        if (old.mgr && _wcsicmp(old.guid.c_str(), w.guid.c_str()) == 0)
-                            std::swap(w.mgr, old.mgr);
-                    if (!w.mgr)
-                        dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&w.mgr));
+                    w.activated = dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&w.mgr));
+                    if (FAILED(w.activated))
+                        w.mgr = nullptr;
                     next.push_back(std::move(w));
                 }
                 if (ps) ps->Release();
@@ -133,13 +133,21 @@ namespace
         return s.empty() ? L"none" : s;
     }
 
+    bool HasTelemetry(const sessionwatch::Sample& s, const std::wstring& guid)
+    {
+        for (int k = 0; k < s.slotCount; ++k)
+            if (_wcsicmp(s.slots[k].device, guid.c_str()) == 0) return true;
+        return false;
+    }
+
     DWORD WINAPI Worker(void*)
     {
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         std::vector<Watched> set;
         std::wstring lastNames;
-        HRESULT lastError = S_OK;
+        std::vector<HRESULT> logged;   // error codes logged since the last good pass (each only once)
         ULONGLONG setAt = 0;
+        bool suspectBefore = false;
         DWORD wait = 0;
         while (!g_stop.load())
         {
@@ -149,18 +157,19 @@ namespace
                 break;
             const ULONGLONG now = GetTickCount64();
             bool failed = false;   // any read of this pass: then rebuild everything next pass
-            auto fail = [&](HRESULT hr, const wchar_t* what) {
+            auto fail = [&](HRESULT hr, const wchar_t* what, const wchar_t* name) {
                 failed = true;
-                if (hr != lastError)   // once per new error code, not every second
-                    traylog::Write(L"Watcher: %s failed (0x%08lX)", what, static_cast<unsigned long>(hr));
-                lastError = hr;
+                if (std::find(logged.begin(), logged.end(), hr) != logged.end())
+                    return;   // once per error code until it works again, not every second
+                logged.push_back(hr);
+                traylog::Write(L"Watcher: %s%s failed (0x%08lX)", what, name, static_cast<unsigned long>(hr));
             };
             if (g_refresh.exchange(false) || now - setAt >= kSetRefreshMs)
             {
                 const HRESULT hr = BuildSet(set);
                 setAt = now;
                 if (FAILED(hr))
-                    fail(hr, L"listing the microphones");
+                    fail(hr, L"listing the microphones", L"");
                 else
                 {
                     const std::wstring names = Names(set);
@@ -174,24 +183,35 @@ namespace
             for (const Watched& w : set)
             {
                 sessionwatch::Mic m{w.guid, w.name};
-                m.error = CountActive(w.mgr, m.activeSessions);
-                if (FAILED(m.error))
+                if (!w.mgr)
                 {
-                    // Device gone, audio service restarted, ...: counted as not in use until it reads again.
-                    m.activeSessions = 0;
-                    fail(m.error, L"reading a microphone's sessions");
+                    m.error = FAILED(w.activated) ? w.activated : E_POINTER;
+                    fail(m.error, L"connecting to the sessions of ", w.name.c_str());
                 }
+                else if (FAILED(m.error = CountActive(w.mgr, m.activeSessions)))
+                    fail(m.error, L"reading the sessions of ", w.name.c_str());
+                if (FAILED(m.error))
+                    m.activeSessions = 0;   // device gone, audio service restarted, ...: not in use until it reads again
                 sample.mics.push_back(std::move(m));
             }
             if (failed)
                 g_refresh = true;
-            else if (lastError != S_OK)
+            else if (!logged.empty())
             {
                 traylog::Write(L"Watcher: reading the microphones works again");
-                lastError = S_OK;
+                logged.clear();
             }
             sample.slotCount = telemetry::ReadAll(sample.slots, 1500);
-            wait = g_onPass ? g_onPass(sample) : 1000;
+            // A microphone in use without telemetry is about to be called a bypass: list the microphones and
+            // connect to their sessions afresh first (once per suspicion; the on-delay is 2 s, passes 250 ms).
+            bool suspect = false;
+            for (const sessionwatch::Mic& m : sample.mics)
+                suspect |= m.activeSessions > 0 && !HasTelemetry(sample, m.guid);
+            if (suspect && !suspectBefore)
+                g_refresh = true;
+            suspectBefore = suspect;
+            const sessionwatch::PassFn onPass = g_onPass.load();
+            wait = onPass ? onPass(sample) : 1000;
             wait = std::clamp<DWORD>(wait, 100, failed ? 1000 : 60000);
         }
         Release(set);
@@ -207,7 +227,7 @@ namespace sessionwatch
     {
         if (g_thread)
             return true;
-        g_onPass = std::move(onPass);
+        g_onPass = onPass;
         g_stop = false;
         g_refresh = true;
         g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
