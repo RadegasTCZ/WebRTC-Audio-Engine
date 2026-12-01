@@ -53,8 +53,10 @@ project or any other upstream author.
 
 ## Privacy
 Everything runs locally; there is no network code. The effect writes a diagnostic log on the PC (see below);
-it records settings, timings and levels, never audio. An administrator can switch on a short diagnostic audio
-recording (`DiagDumpSeconds` under `HKLM\SOFTWARE\WebrtcAudioEngine\Diagnostics`); it is off by default.
+it records settings, timings and levels, never audio. The tray app keeps a small log of its own in your temp folder:
+microphone names and when a microphone was recorded without the effect, never app names or audio. An
+administrator can switch on a short diagnostic audio recording (`DiagDumpSeconds` under
+`HKLM\SOFTWARE\WebrtcAudioEngine\Diagnostics`); it is off by default.
 
 ## Layout
 - `src/` the effect (APO DLL loaded by audiodg) and the processing core
@@ -98,11 +100,12 @@ cmake --build ..\build --config Release
 .\scripts\Install-Package.ps1       # install the effect pack + settings app (restarts Windows Audio)
 .\scripts\Install-SettingsApp.ps1   # optional: update just the settings app from the build folder
 .\scripts\Set-VoiceSettings.ps1     # show/change settings from the command line
-.\scripts\Collect-Log.ps1           # copy the newest log segments to ..\logs and show the end (-All, -Zip)
+.\scripts\Collect-Log.ps1           # copy the newest log segments + the tray log to ..\logs, show the end (-All, -Zip)
 ```
 The effect logs to audiodg's own temp folder, `C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp\WebrtcAudioEngine`
 (admins only), as `engine-<start time>.log` segments: a new one per audio session, per day and per 1 MB. It keeps
-the newest 10, none older than 14 days; uninstalling removes them.
+the newest 10, none older than 14 days; uninstalling removes them. The tray app logs to
+`%TEMP%\WebrtcAudioEngine-Tray\tray.log` of the signed-in user (rolled to `tray.old.log` at 256 KB).
 
 Installing the driver installs the settings app too: Windows runs `WebrtcAudioEngineSettings.exe /install` from the
 package, which adds it to Program Files, the Start menu, sign-in (tray icon) and, when installed without the

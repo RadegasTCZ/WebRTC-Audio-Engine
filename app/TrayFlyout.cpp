@@ -17,6 +17,8 @@
 #include "../src/Settings.h"
 #include "../src/Telemetry.h"
 #include "Glyph.h"
+#include "TrayLog.h"
+#include "version.h"
 
 namespace
 {
@@ -705,6 +707,10 @@ namespace
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_ENDSESSION:   // sign-out or shutdown ends the process without ExitApp
+            if (wp)
+                traylog::Write(L"Tray stopped (Windows is signing out or shutting down)");
+            return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -733,11 +739,23 @@ namespace tray
         ChangeWindowMessageFilterEx(g_flyout, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
         ChangeWindowMessageFilterEx(g_flyout, WM_COMMAND, MSGFLT_ALLOW, nullptr);
         AddTrayIcon();
+        // Elevated runs log into the elevating account's %TEMP%: say so, the log is then not in the usual place.
+        bool elevated = false;
+        HANDLE token = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        {
+            TOKEN_ELEVATION e{};
+            DWORD len = 0;
+            elevated = GetTokenInformation(token, TokenElevation, &e, sizeof(e), &len) && e.TokenIsElevated;
+            CloseHandle(token);
+        }
+        traylog::Write(L"Tray started, version %hs%s", WAE_VERSION_STR, elevated ? L", elevated" : L"");
         return true;
     }
 
     void Shutdown()
     {
+        traylog::Write(L"Tray stopped");
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_icon) DestroyIcon(g_icon);
         if (g_flyout) DestroyWindow(g_flyout);
