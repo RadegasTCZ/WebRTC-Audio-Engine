@@ -200,10 +200,31 @@ static void TestSlotClaim()
     const uint64_t now = 100000;
     sl[0].key = 11;
     sl[0].tickMs = now - 6000;   // paused for 6 s
+    const uint64_t claimed = now - telemetry::kClaimAgeMs;
     EXPECT(telemetry::ClaimSlotIn(*sec, 22, now) == &sl[1], "a stale slot was taken while free ones were left");
     EXPECT(sl[0].key == 11, "the paused microphone lost its slot");
-    EXPECT(sl[1].tickMs == now, "a claimed slot is not marked fresh");
+    EXPECT(sl[1].tickMs == claimed && telemetry::kClaimAgeMs > 1500 && telemetry::kClaimAgeMs < telemetry::kSlotStaleMs,
+           "a claimed slot must look neither current to the tray (1.5 s) nor stale");
+    // The paused microphone's slot still holds its last stream's meters (here an echo alert's target).
+    sl[0].values.refTargetMs = 75;
+    sl[0].values.aecRunning = 1;
+    const uint32_t seq0 = sl[0].seq;
     EXPECT(telemetry::ClaimSlotIn(*sec, 11, now) == &sl[0], "the resumed microphone did not get its own slot back");
+    EXPECT(sl[0].values.refTargetMs == 0 && sl[0].values.aecRunning == 0 && sl[0].tickMs == claimed,
+           "a resumed stream showed the previous stream's meters as current (target %.0f, tick %lld ms ago)",
+           sl[0].values.refTargetMs, static_cast<long long>(now - sl[0].tickMs));
+    EXPECT(sl[0].seq == seq0 + 2, "the meters were cleared outside an odd seq (%u -> %u)", seq0, sl[0].seq);
+    // Another stream of the same microphone publishes (100 ms ago): a second stream keeps its meters and tick.
+    sl[0].values.refTargetMs = 40;
+    sl[0].tickMs = now - 100;
+    EXPECT(telemetry::ClaimSlotIn(*sec, 11, now) == &sl[0] && sl[0].values.refTargetMs == 40 && sl[0].tickMs == now - 100,
+           "a second stream cleared or moved the meters of a running one");
+    sl[0].tickMs = now + 30;   // published after `now` was read
+    EXPECT(telemetry::ClaimSlotIn(*sec, 11, now) == &sl[0] && sl[0].tickMs == now + 30, "a newer tick was moved back");
+    sl[0].seq |= 1u;           // a writer holds it right now: leave it
+    sl[0].tickMs = now - 6000;
+    EXPECT(telemetry::ClaimSlotIn(*sec, 11, now) == &sl[0] && sl[0].values.refTargetMs == 40, "cleared under a writer");
+    sl[0].seq += 1;
     for (int i = 0; i < telemetry::kMaxSlots; ++i)
     {
         sl[i].key = 100 + i;
@@ -212,9 +233,13 @@ static void TestSlotClaim()
     sl[3].tickMs = now - 9000;
     sl[5].tickMs = now - 7000;
     EXPECT(telemetry::ClaimSlotIn(*sec, 999, now) == &sl[3], "not the longest unused stale slot");
-    EXPECT(sl[3].key == 999 && sl[3].tickMs == now, "the stale slot was not taken over");
+    EXPECT(sl[3].key == 999 && sl[3].tickMs == claimed, "the stale slot was not taken over");
     sl[5].tickMs = now + 50;     // its owner published after `now` was read: fresh, not stale
     EXPECT(telemetry::ClaimSlotIn(*sec, 1000, now) == nullptr, "a slot was taken although none was stale");
+    for (int i = 0; i < telemetry::kMaxSlots; ++i)
+        if (i != 3) sl[i].tickMs = now + 2900;
+    EXPECT(telemetry::ClaimSlotIn(*sec, 1001, now + 2900) == nullptr, "a just-claimed slot was taken before its first meters");
+    EXPECT(telemetry::ClaimSlotIn(*sec, 1001, now + 3100) == &sl[3], "a claim that never published stays protected for good");
 }
 
 int main()

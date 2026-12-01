@@ -76,18 +76,31 @@ namespace telemetry
         };
         // A slot that changes owner: odd seq while the names and values change (readers skip it), so the tray
         // never sees the new owner's tick with the previous owner's name or meters (2026-12-01 review).
+        const uint64_t claimTick = now > kClaimAgeMs ? now - kClaimAgeMs : 0;
         auto take = [&](Slot& slot) {
             const uint32_t even = slot.seq & ~1u;   // never inherit a half-finished update
             slot.seq = even + 1;
             setNames(slot);
             slot.values = Values{};
-            slot.tickMs = now;  // fresh: not stale for another device until it stops publishing
+            slot.tickMs = claimTick;  // not current for readers, not stale for another device for 3 s
             InterlockedExchange(reinterpret_cast<volatile LONG*>(&slot.seq), static_cast<LONG>(even + 2));   // full barrier
             return &slot;
         };
         auto own = [&](Slot& slot) {   // another stream of the same device, or this stream locking again
             setNames(slot);
-            slot.tickMs = now;  // not stale while it starts (its first meters come 100 ms later)
+            if (slot.tickMs >= claimTick)
+                return &slot;   // published within 2 s (another stream of this device runs): keep its meters and tick
+            // Nobody publishes: the meters are an earlier stream's (maybe an echo alert). Clear them like a take,
+            // so the tray never shows them as this stream's (they looked current for ~0.3 s before 2026-12-01).
+            // A writer holding the slot right now means it is current after all: then leave it.
+            const uint32_t s = slot.seq;
+            if (!(s & 1u) && static_cast<uint32_t>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&slot.seq),
+                                                                              static_cast<LONG>(s + 1), static_cast<LONG>(s))) == s)
+            {
+                slot.values = Values{};
+                slot.tickMs = claimTick;
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&slot.seq), static_cast<LONG>(s + 2));   // full barrier
+            }
             return &slot;
         };
         for (Slot& slot : s.slots)

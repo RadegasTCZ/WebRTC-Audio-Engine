@@ -15,6 +15,10 @@ namespace telemetry
     inline constexpr uint32_t kVersion = 6;
     inline constexpr int kMaxSlots = 8;
     inline constexpr uint64_t kSlotStaleMs = 5000;  // a slot not updated for this long may be reused
+    // A claim sets the slot's tick this far back (2026-12-01 review): older than any reader's maxAge (1500 ms), so
+    // a stream that only started, or the meters an earlier stream left, never look current; still 3 s before
+    // the slot counts as stale. The first Publish (about 100 ms into the stream) makes it current.
+    inline constexpr uint64_t kClaimAgeMs = 2000;
 
     struct Values
     {
