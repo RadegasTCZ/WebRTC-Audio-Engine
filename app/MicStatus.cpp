@@ -108,9 +108,10 @@ namespace micstatus
             const bool bypassed = bypassCond && Elapsed(t.bypassSince, nowMs) >= kBypassOnMs;
 
             // Echo timing: on at once, off 2 s after the last pass that raised it (like today's flyout row).
-            // The values that raised it are kept for the red text. It ends at once when the microphone is no
-            // longer watched; when only its telemetry ends, the 2 s still run (spec table, literal reading).
-            const EchoCause cause = processed ? EchoAlertCause(*in.telemetry) : EchoCause::None;
+            // The values that raised it are kept for the red text. Only while the microphone is in use: it ends
+            // at once when the recording stops or the microphone is no longer watched (owner, 2026-12-01; the
+            // meters stay readable ~1.5 s after a stop, which made the red last ~3.5 s after a call).
+            const EchoCause cause = processed && inUse ? EchoAlertCause(*in.telemetry) : EchoCause::None;
             if (cause != EchoCause::None)
             {
                 t.echo = true;
@@ -118,7 +119,7 @@ namespace micstatus
                 t.echoCause = cause;
                 t.echoValues = *in.telemetry;
             }
-            else if (!watched || Elapsed(t.echoLast, nowMs) >= kEchoOffMs)
+            else if (!watched || !inUse || Elapsed(t.echoLast, nowMs) >= kEchoOffMs)
                 t.echo = false;
 
             const State s = bypassed ? State::Bypassed : t.echo ? State::EchoTiming : processed ? State::Working : State::Idle;

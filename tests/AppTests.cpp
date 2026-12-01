@@ -470,11 +470,15 @@ static void TestStateTable()
         v.refBacklogMs = -1;
         EXPECT(One(m, In(L"{A}", 1, v), 250) == State::Working, "sentinel backlog is Working");
     }
-    {   // Echo hold: runs on when only the telemetry ends; ends at once when the microphone is no longer watched.
+    {   // Echo only while in use (owner, 2026-12-01): ends at once when the recording stops, even with the meters
+        // still readable; never raised by meters left over after a stop; ends at once when no longer watched.
         Model m;
         One(m, In(L"{A}", 1, Alerting()), 0);
-        EXPECT(One(m, In(L"{A}", 0, std::nullopt), 250) == State::EchoTiming, "hold runs on after the telemetry ends");
-        EXPECT(One(m, In(L"{A}", 0, std::nullopt), 2000) == State::Idle, "hold over after 2 s");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 250) == State::EchoTiming, "hold runs on while still in use");
+        EXPECT(One(m, In(L"{A}", 0, Alerting()), 500) == State::Working, "stopped: echo ends at once (meters still readable)");
+        EXPECT(m.Mics()[0].echoCause == EchoCause::None, "no echo cause after a stop");
+        EXPECT(One(m, In(L"{A}", 0, Alerting()), 750) == State::Working, "left-over alerting meters after a stop raise nothing");
+        EXPECT(One(m, In(L"{A}", 0, std::nullopt), 1000) == State::Idle, "idle after the meters end");
         One(m, In(L"{A}", 1, Alerting()), 3000);
         EXPECT(One(m, In(L"{A}", 1, std::nullopt, L"Mic", true, false), 3250) == State::Idle, "disconnected: echo ends at once");
     }
