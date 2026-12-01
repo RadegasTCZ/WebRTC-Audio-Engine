@@ -64,6 +64,11 @@ namespace micstatus
         std::vector<Track> next;
         next.reserve(mics.size());
         m_view.clear();
+        // "2 s without a break" needs passes in between: after a gap (the watcher stalled) a pending bypass starts
+        // its on-delay again, so two passes around a stall cannot make one out of two normal starts (review
+        // 2026-12-01). A bypass already shown stays.
+        const bool gap = m_lastUpdateMs.has_value() && Elapsed(*m_lastUpdateMs, nowMs) > kMaxPassGapMs;
+        m_lastUpdateMs = nowMs;
         for (const MicInput& in : mics)
         {
             // No GUID: nothing to key it by. The same GUID twice: the first entry counts.
@@ -98,6 +103,8 @@ namespace micstatus
                 t.bypassSince = nowMs;
                 t.processedBefore = t.prevProcessed;
             }
+            else if (gap && t.state != State::Bypassed)
+                t.bypassSince = nowMs;
             const bool bypassed = bypassCond && Elapsed(t.bypassSince, nowMs) >= kBypassOnMs;
 
             // Echo timing: on at once, off 2 s after the last pass that raised it (like today's flyout row).
@@ -162,6 +169,7 @@ namespace micstatus
             if (t.state != State::Idle) out.push_back({t.guid, t.name, t.state, State::Idle, Elapsed(t.since, nowMs), 0, false});
         m_tracks.clear();
         m_view.clear();
+        m_lastUpdateMs.reset();
         return out;
     }
 

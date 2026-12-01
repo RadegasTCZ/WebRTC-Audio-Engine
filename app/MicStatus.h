@@ -19,6 +19,7 @@ namespace micstatus
     enum class State { Idle, Working, EchoTiming, Bypassed };
 
     inline constexpr uint64_t kBypassOnMs = 2000;   // Bypassed: on after 2 s continuous, off at once
+    inline constexpr uint64_t kMaxPassGapMs = 1500; // passes further apart than this break "continuous"
     inline constexpr uint64_t kEchoOffMs = 2000;    // Echo timing: on at once, off 2 s after the condition ends
     inline constexpr uint64_t kBlinkMs = 60000;     // a bypass blinks for its first 60 s, or until the flyout opens
     inline constexpr size_t kTipChars = 127;        // NOTIFYICONDATA szTip holds 128 including the NUL
@@ -101,6 +102,7 @@ namespace micstatus
         };
         std::vector<Track> m_tracks;
         std::vector<MicView> m_view;
+        std::optional<uint64_t> m_lastUpdateMs;   // the previous pass (none yet)
     };
 
     // "recorded without the effect", "echo timing", "in use", or empty for Idle (hover text and pickers).

@@ -305,6 +305,17 @@ static State One(Model& m, const MicInput& in, uint64_t t, bool busy = false)
     return m.Mics().empty() ? State::Idle : m.Mics()[0].state;
 }
 
+// The watcher's 250 ms passes from `from` to `to` (inclusive) with the same input: the bypass on-delay needs passes
+// in between (a gap over kMaxPassGapMs restarts it).
+static void Hold(Model& m, const std::vector<MicInput>& in, uint64_t from, uint64_t to, bool busy = false)
+{
+    for (uint64_t t = from; t <= to; t += 250) m.Update(in, busy, t);
+}
+static void Hold(Model& m, const MicInput& in, uint64_t from, uint64_t to, bool busy = false)
+{
+    Hold(m, std::vector<MicInput>{in}, from, to, busy);
+}
+
 static const char* Name(State s)
 {
     switch (s)
@@ -365,6 +376,7 @@ static void TestStateTable()
         EXPECT(m.Mics()[0].state == State::Working && tr.size() == 1 && tr[0].from == State::Bypassed && tr[0].durationMs == 3000,
                "bypass off at once when processed");
         m.Update({In(L"{A}", 2, std::nullopt)}, false, 6000);
+        Hold(m, In(L"{A}", 2, std::nullopt), 6250, 7750);
         EXPECT(One(m, In(L"{A}", 2, std::nullopt), 8000) == State::Bypassed, "bypassed again");
         EXPECT(One(m, In(L"{A}", 0, std::nullopt), 8100) == State::Idle, "bypass off at once when not in use");
     }
@@ -374,8 +386,22 @@ static void TestStateTable()
         One(m, In(L"{A}", 1, std::nullopt), 1500);
         One(m, In(L"{A}", 1, Quiet()), 1750);
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 2000) == State::Idle, "bypass not continuous: still Idle at 2 s");
+        Hold(m, In(L"{A}", 1, std::nullopt), 2250, 3750);
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 3999) == State::Idle, "1.999 s after the restart");
         EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4000) == State::Bypassed, "2 s after the restart");
+    }
+    {   // A stalled watcher: two passes more than 1.5 s apart are not "2 s without a break" (review 2026-12-01).
+        Model m;
+        One(m, In(L"{A}", 1, std::nullopt), 0);   // a normal start seen before its telemetry...
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 2500) == State::Idle, "no bypass from two passes 2.5 s apart");
+        Hold(m, In(L"{A}", 1, std::nullopt), 2750, 4250);
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4499) == State::Idle, "the on-delay restarted at the late pass");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 4500) == State::Bypassed, "2 s of passes after the gap");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 8000) == State::Bypassed, "a shown bypass survives a gap");
+        One(m, In(L"{A}", 0, std::nullopt), 8250);
+        One(m, In(L"{A}", 1, std::nullopt), 8500);
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 10000) == State::Idle, "a 1.5 s gap is no break...");
+        EXPECT(One(m, In(L"{A}", 1, std::nullopt), 10500) == State::Bypassed, "...so 2 s after its start it shows");
     }
     {   // A normal start: telemetry 0.1-0.3 s after the session, any pass rate: never Bypassed.
         int bad = 0;
@@ -464,6 +490,7 @@ static void TestStateTable()
         One(m, In(L"{A}", 1, Quiet()), 0);
         One(m, In(L"{A}", 1, Quiet()), 1000);
         One(m, In(L"{A}", 1, std::nullopt), 1250);
+        Hold(m, In(L"{A}", 1, std::nullopt), 1500, 3000);
         auto tr = m.Update({In(L"{A}", 1, std::nullopt)}, false, 3250);
         EXPECT(tr.size() == 1 && tr[0].to == State::Bypassed && tr[0].processedBefore && tr[0].activeSessions == 1, "processedBefore after a lost slot");
     }
@@ -476,6 +503,7 @@ static void TestUnknown()
     for (uint64_t t = 0; t <= 5000; t += 250) EXPECT(One(m, In(L"{A}", 1, std::nullopt), t, true) == State::Idle, "unknown flagged at %llu", static_cast<unsigned long long>(t));
     EXPECT(m.Mics()[0].unknown, "unknown not reported");
     EXPECT(One(m, In(L"{A}", 1, std::nullopt), 5250) == State::Idle && !m.Mics()[0].unknown, "slots free again: the 2 s start now");
+    Hold(m, In(L"{A}", 1, std::nullopt), 5500, 7000);
     EXPECT(One(m, In(L"{A}", 1, std::nullopt), 7249) == State::Idle, "not before 2 s after the slots freed");
     EXPECT(One(m, In(L"{A}", 1, std::nullopt), 7250) == State::Bypassed, "Bypassed 2 s after the slots freed");
     EXPECT(One(m, In(L"{A}", 1, std::nullopt), 7500, true) == State::Idle, "all busy again: the bypass ends at once");
@@ -486,38 +514,32 @@ static void TestBlink()
 {
     std::printf("[8] blink: first 60 s or until the flyout opens; the next bypass blinks again\n");
     Model m;
-    One(m, In(L"{A}", 1, std::nullopt), 0);
-    One(m, In(L"{A}", 1, std::nullopt), 2000);
+    Hold(m, In(L"{A}", 1, std::nullopt), 0, 2000);
     EXPECT(m.IconState() == State::Bypassed && m.Blinking(2000), "a new bypass blinks");
     EXPECT(m.Blinking(61999) && !m.Blinking(62000), "blinks exactly 60 s");
     One(m, In(L"{A}", 1, std::nullopt), 70000);
     EXPECT(m.IconState() == State::Bypassed && !m.Blinking(70000), "steady red after 60 s");
     One(m, In(L"{A}", 0, std::nullopt), 71000);
     EXPECT(m.IconState() == State::Idle && m.BlinkUntilMs() == 0, "bypass over: plain icon");
-    One(m, In(L"{A}", 1, std::nullopt), 72000);
-    One(m, In(L"{A}", 1, std::nullopt), 74000);
+    Hold(m, In(L"{A}", 1, std::nullopt), 72000, 74000);
     EXPECT(m.Blinking(74000), "the next bypass blinks again");
     m.FlyoutOpened(80000);
     EXPECT(!m.Blinking(80000) && m.IconState() == State::Bypassed, "flyout opened: steady red");
     One(m, In(L"{A}", 1, std::nullopt), 90000);
     EXPECT(!m.Blinking(90000), "stays steady after the flyout closed");
     One(m, In(L"{A}", 1, Quiet()), 91000);
-    One(m, In(L"{A}", 1, std::nullopt), 91250);
-    One(m, In(L"{A}", 1, std::nullopt), 93250);
+    Hold(m, In(L"{A}", 1, std::nullopt), 91250, 93250);
     EXPECT(m.Blinking(93250), "a bypass after the flyout was opened blinks again");
     // A flyout opened before a bypass begins does not silence it.
     Model n;
     n.FlyoutOpened(0);
-    One(n, In(L"{A}", 1, std::nullopt), 100);
-    One(n, In(L"{A}", 1, std::nullopt), 2100);
+    Hold(n, In(L"{A}", 1, std::nullopt), 100, 2100);
     EXPECT(n.Blinking(2100), "flyout opened earlier silenced a later bypass");
     // Two microphones: an old steady bypass and a new one: the new one makes the icon blink.
     Model two;
-    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 0, std::nullopt)}, false, 0);
-    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 0, std::nullopt)}, false, 2000);
+    Hold(two, {In(L"{A}", 1, std::nullopt), In(L"{B}", 0, std::nullopt)}, 0, 2000);
     two.FlyoutOpened(3000);
-    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 1, std::nullopt)}, false, 4000);
-    two.Update({In(L"{A}", 1, std::nullopt), In(L"{B}", 1, std::nullopt)}, false, 6000);
+    Hold(two, {In(L"{A}", 1, std::nullopt), In(L"{B}", 1, std::nullopt)}, 4000, 6000);
     EXPECT(two.Blinking(6000) && two.BlinkUntilMs() == 66000, "second microphone's bypass blinks (until %llu)",
            static_cast<unsigned long long>(two.BlinkUntilMs()));
 }
@@ -554,7 +576,7 @@ static void TestTwoMics()
            "a vanished microphone ends its bypass");
     m.Update({In(L"{bbbb}", 1, Quiet()), In(L"{AAAA}", 1, std::nullopt)}, false, 6000);
     EXPECT(m.Mics()[1].state == State::Idle, "comes back: not Bypassed at once");
-    m.Update({In(L"{bbbb}", 1, Quiet()), In(L"{AAAA}", 1, std::nullopt)}, false, 8000);
+    Hold(m, {In(L"{bbbb}", 1, Quiet()), In(L"{AAAA}", 1, std::nullopt)}, 6250, 8000);
     EXPECT(m.Mics()[1].state == State::Bypassed, "comes back: Bypassed after its own 2 s");
     // Tray exit during a bypass: end lines for every state.
     tr = m.EndAll(9000);
