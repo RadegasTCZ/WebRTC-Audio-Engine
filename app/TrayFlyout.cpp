@@ -883,6 +883,14 @@ namespace
         case WM_ERASEBKGND:
             return 1;
         case WM_ENDSESSION:   // sign-out or shutdown ends the process without ExitApp
+            if (wp && (lp & ENDSESSION_CLOSEAPP))
+            {
+                // Restart Manager (an installer replacing files in use) asks the app to close and waits for it:
+                // close properly instead of staying without the watcher (2026-12-01 review).
+                traylog::Write(L"Tray closing (Windows asked it to close, e.g. for an installer)");
+                app::ExitApp();
+                return 0;
+            }
             if (wp)
             {
                 traystatus::Stop();   // end lines for a bypass still running

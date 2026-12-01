@@ -48,8 +48,10 @@ namespace
     // The active capture endpoints with our pack selected, each with a session manager activated afresh (a
     // manager kept from before an audio service restart could keep reporting sessions that are gone, or fail
     // for good; 2026-12-01 review). Returns the HRESULT of the enumeration; on a failure the old set stays.
-    HRESULT BuildSet(std::vector<Watched>& set)
+    // unreadable: endpoints that could not be read (left out until the next rebuild).
+    HRESULT BuildSet(std::vector<Watched>& set, int& unreadable)
     {
+        unreadable = 0;
         IMMDeviceEnumerator* en = nullptr;
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
                                       reinterpret_cast<void**>(&en));
@@ -67,8 +69,10 @@ namespace
                 IMMDevice* dev = nullptr;
                 IPropertyStore* ps = nullptr;
                 LPWSTR id = nullptr;
-                if (SUCCEEDED(col->Item(i, &dev)) && SUCCEEDED(dev->GetId(&id)) && SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) &&
-                    app::UsesOurPack(ps))
+                const bool read = SUCCEEDED(col->Item(i, &dev)) && SUCCEEDED(dev->GetId(&id)) && SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps));
+                if (!read)
+                    ++unreadable;
+                else if (app::UsesOurPack(ps))
                 {
                     Watched w{app::EndpointGuid(id), FriendlyName(ps)};
                     w.activated = dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&w.mgr));
@@ -146,6 +150,7 @@ namespace
         std::vector<Watched> set;
         std::wstring lastNames;
         std::vector<HRESULT> logged;   // error codes logged since the last good pass (each only once)
+        int lastUnreadable = 0;
         ULONGLONG setAt = 0;
         bool suspectBefore = false;
         DWORD wait = 0;
@@ -166,7 +171,8 @@ namespace
             };
             if (g_refresh.exchange(false) || now - setAt >= kSetRefreshMs)
             {
-                const HRESULT hr = BuildSet(set);
+                int unreadable = 0;
+                const HRESULT hr = BuildSet(set, unreadable);
                 setAt = now;
                 if (FAILED(hr))
                     fail(hr, L"listing the microphones", L"");
@@ -176,6 +182,9 @@ namespace
                     if (names != lastNames)
                         traylog::Write(L"Watching microphones with the effect: %s", names.c_str());
                     lastNames = names;
+                    if (unreadable != lastUnreadable)
+                        traylog::Write(L"Watcher: %d microphone(s) could not be read (left out until the next check)", unreadable);
+                    lastUnreadable = unreadable;
                 }
             }
             sessionwatch::Sample sample;
