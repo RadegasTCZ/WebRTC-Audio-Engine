@@ -193,7 +193,7 @@ static void TestMeterSentinel()
     EXPECT(idleTicks > 0 && idleSentinel == idleTicks, "%d of %d idle meter(s) not \"not available\"", idleTicks - idleSentinel, idleTicks);
 }
 
-// ---- Voice Enhance (round 4) ----
+// ---- Voice Isolation (round 4) ----
 
 static void TestSmoothNs()
 {
@@ -258,9 +258,35 @@ static Settings EnhanceOnly()
     return s;
 }
 
+static void TestNoiseSwitch()
+{
+    std::printf("one switch for noise suppression and Voice Isolation: off = both, on = the one that was in use\n");
+    for (uint32_t ns = 0; ns < 2; ++ns)
+        for (uint32_t ve = 0; ve < 2; ++ve)
+        {
+            if (!ns && !ve) continue;
+            Settings s{};
+            s.nsEnabled = ns; s.voiceEnhance = ve;
+            for (int round = 0; round < 2; ++round)
+            {
+                s.SwitchNoise(false);
+                EXPECT(!s.nsEnabled && !s.voiceEnhance && !s.NoiseOn(), "ns %u ve %u: not off", ns, ve);
+                s.SwitchNoise(false);   // off twice must not forget
+                s.SwitchNoise(true);
+                EXPECT(s.nsEnabled && s.voiceEnhance == ve && s.NoiseOn(), "ns %u ve %u: came back as ns %u ve %u", ns, ve, s.nsEnabled, s.voiceEnhance);
+                s.SwitchNoise(true);
+                EXPECT(s.voiceEnhance == ve, "on twice changed Voice Isolation");
+            }
+        }
+    Settings never{};
+    never.nsEnabled = 0;
+    never.SwitchNoise(true);
+    EXPECT(never.nsEnabled && !never.voiceEnhance, "Voice Isolation came on although it was never used");
+}
+
 static void TestVoiceEnhance()
 {
-    std::printf("Voice Enhance: detector gains, model failure, live switching, comfort noise, mute, bypass\n");
+    std::printf("Voice Isolation: detector gains, model failure, live switching, comfort noise, mute, bypass\n");
     const int frames = 48000 * 6;
     const size_t half = static_cast<size_t>(frames / 2) * kCh;
     const auto noise = Noise(frames, -45.0f, 31);
@@ -353,8 +379,8 @@ static void TestVoiceEnhance()
     // On from the start: far below what 21 dB of noise suppression alone leaves.
     const auto a = Run(noise, {480}, on), b = Run(noise, {480}, ns21);
     const double ve = RmsDb(a, half, a.size()), ns = RmsDb(b, half, b.size());
-    std::printf("    steady noise -45 dBFS -> smoothed NS %.1f, Voice Enhance %.1f dBFS\n", ns, ve);
-    EXPECT(ve < ns - 12.0, "Voice Enhance leaves %.1f dBFS, NS alone %.1f", ve, ns);
+    std::printf("    steady noise -45 dBFS -> smoothed NS %.1f, Voice Isolation %.1f dBFS\n", ns, ve);
+    EXPECT(ve < ns - 12.0, "Voice Isolation leaves %.1f dBFS, NS alone %.1f", ve, ns);
 
     // Without the model: exactly the smoothed 21 dB NS (plus comfort noise), although the NS switch is off.
     {
@@ -427,7 +453,7 @@ static void TestVoiceEnhance()
         EXPECT(std::fabs(level + 90.0) < 0.5, "comfort noise at %.1f dBFS", level);
         EXPECT(zerosRun < 48, "%d zeros in a row", zerosRun);
         const auto without = Run(quiet, {480}, ns21);
-        EXPECT(RmsDb(without, half, without.size()) < -120.0, "comfort noise although Voice Enhance is off");
+        EXPECT(RmsDb(without, half, without.size()) < -120.0, "comfort noise although Voice Isolation is off");
         // The same as 16-bit samples, as programs may get it: half a step is about -96 dBFS, so it survives.
         int run = 0, worst = 0;
         for (size_t i = half; i < y.size(); i += kCh) { run = std::lround(y[i] * 32767.0f) == 0 ? run + 1 : 0; worst = std::max(worst, run); }
@@ -1637,7 +1663,7 @@ int main()
         Settings smooth = all; smooth.nsSmooth = 1;
         bench("everything on, NS smoothed", smooth, true);
         Settings enhance = all; enhance.voiceEnhance = 1;
-        bench("everything on, Voice Enhance", enhance, true);
+        bench("everything on, Voice Isolation", enhance, true);
         Settings noNs = all; noNs.nsEnabled = 0;
         bench("NS switched off", noNs, true);
         Settings none = all; none.aecEnabled = 0; none.nsEnabled = 0; none.agcEnabled = 0; none.hpfEnabled = 0; none.lpfEnabled = 0;
@@ -1957,6 +1983,7 @@ int main()
     }
 
     TestSmoothNs();
+    TestNoiseSwitch();
     TestVoiceEnhance();
     TestSlideBeyondMicDelay();
     TestCappedFloor();

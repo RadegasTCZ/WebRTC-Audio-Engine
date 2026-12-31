@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RadegasTCZ
 // Tray icon + a home-brew flyout: pick a microphone, then quick switches for echo cancellation, noise
-// suppression (Voice Enhance counts as part of it), automatic gain and cleanup, each with an activity dot; pointing at a row's dot or name
+// suppression (Voice Isolation counts as part of it), automatic gain and cleanup, each with an activity dot; pointing at a row's dot or name
 // (or tabbing to it) shows a small bubble with its live status from the audio effect's telemetry. Drawn with the shared kit (Ui.h); follows the light/dark theme.
 //
 // Dots: lit = working, amber = holding/waiting, filled grey = switched off, hollow ring = this
@@ -364,7 +364,7 @@ namespace
         switch (row)
         {
         case ROW_AEC: return s.aecEnabled;
-        case ROW_NS: return s.nsEnabled || s.voiceEnhance;   // one switch for both, as in Windows Settings
+        case ROW_NS: return s.NoiseOn();   // one switch for both, as in Windows Settings
         case ROW_AGC: return s.agcEnabled;
         default: return s.hpfEnabled || s.lpfEnabled;
         }
@@ -573,10 +573,7 @@ namespace
         switch (row)
         {
         case ROW_AEC: s.aecEnabled = !s.aecEnabled; break;
-        case ROW_NS:   // off switches Voice Enhance off too; on brings back the normal one (SetAudioSystemEffectState does the same)
-            if (RowOn(s, row)) s.nsEnabled = s.voiceEnhance = 0;
-            else s.nsEnabled = 1;
-            break;
+        case ROW_NS: s.SwitchNoise(!s.NoiseOn()); break;   // off: Voice Isolation too; on: the one that was in use
         case ROW_AGC: s.agcEnabled = !s.agcEnabled; break;
         case ROW_CLEANUP:
         {

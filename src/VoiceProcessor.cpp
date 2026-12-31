@@ -50,7 +50,7 @@ namespace
         return p.Sanitised();
     }
 
-    // What the noise suppressor does: the user's settings, or Voice Enhance's fixed ones.
+    // What the noise suppressor does: the user's settings, or Voice Isolation's fixed ones.
     struct NsPlan { bool on; int level; bool smooth; };
     NsPlan NsFrom(const Settings& s) noexcept
     {
@@ -61,7 +61,7 @@ namespace
     std::unique_ptr<VoiceEnhancer> LoadEnhancer() noexcept
     {
         auto e = VoiceEnhancer::Create();
-        if (!e) apolog::Write(L"[voice enhance] model not loaded (no memory?): smoothed 21 dB noise suppression only");
+        if (!e) apolog::Write(L"[voice isolation] model not loaded (no memory?): smoothed 21 dB noise suppression only");
         return e;
     }
 
@@ -549,7 +549,7 @@ void VoiceProcessor::Reset() noexcept
     for (auto& d : m_aecStandIn) d.Clear();
     m_nsDry.Clear();
     m_enhDry.Clear();
-    // Voice Enhance on from the start: heard from the first block. Otherwise it listens first (see ProcessBlock).
+    // Voice Isolation on from the start: heard from the first block. Otherwise it listens first (see ProcessBlock).
     m_enhRunning = m_settings.voiceEnhance && m_enh;
     m_enhWarm = 0;
     if (m_enhRunning) m_enh->Reset();
@@ -727,7 +727,7 @@ void VoiceProcessor::ProcessBlock() noexcept
     for (int i = 0; i < kBlock; ++i)
         m_voice[i] = m_d1[i] + m_nsMix.At(i) * (m_nsOut[i] - m_d1[i]);
 
-    // Voice Enhance: RNNoise hears the signal before NS and turns the NS output down. Switched on during a
+    // Voice Isolation: RNNoise hears the signal before NS and turns the NS output down. Switched on during a
     // stream it first listens without being heard. Switched off it stops once it has faded out; its delay stays.
     {
         const bool want = m_settings.voiceEnhance && m_enh;
@@ -764,7 +764,7 @@ void VoiceProcessor::ProcessBlock() noexcept
     for (int i = 0; i < kBlock; ++i)
         m_voice[i] += m_limMix.At(i) * (m_tmp[i] - m_voice[i]);
 
-    // Comfort noise, only with Voice Enhance: enough that programs never get digital silence. Not while the
+    // Comfort noise, only with Voice Isolation: enough that programs never get digital silence. Not while the
     // microphone itself delivers digital silence (muted), so mute stays silent. This output block holds the
     // sound of the input blocks 2 and 3 back (kAlgorithmLatency = 2.5 blocks; later by the mic delay, up to 25 ms,
     // which does not matter at this level).

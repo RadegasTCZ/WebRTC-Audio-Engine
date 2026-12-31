@@ -1152,7 +1152,7 @@ STDMETHODIMP CEngineApo::GetControllableSystemEffectsList(AUDIO_SYSTEMEFFECT** e
         return E_OUTOFMEMORY;
     auto state = [](uint32_t on) { return on ? AUDIO_SYSTEMEFFECT_STATE_ON : AUDIO_SYSTEMEFFECT_STATE_OFF; };
     list[0] = {kEffectAec, TRUE, state(s.aecEnabled)};
-    const uint32_t noise = s.nsEnabled | s.voiceEnhance;   // Voice Enhance replaces noise suppression: one entry in Windows
+    const uint32_t noise = s.NoiseOn() ? 1u : 0u;   // Voice Isolation replaces noise suppression: one entry in Windows
     list[1] = {kEffectNs, TRUE, state(noise)};
     list[2] = {kEffectAgc, TRUE, state(s.agcEnabled)};
     *effects = list;
@@ -1175,7 +1175,7 @@ STDMETHODIMP CEngineApo::GetControllableSystemEffectsList(AUDIO_SYSTEMEFFECT** e
             if (!kept) CloseHandle(dup);
         }
     }
-    apolog::Write(L"[%s #%ld] GetControllableSystemEffectsList -> AEC=%u NS=%u (Voice Enhance=%u) AGC=%u (event=%p)", SlotName(), m_instanceId,
+    apolog::Write(L"[%s #%ld] GetControllableSystemEffectsList -> AEC=%u NS=%u (Voice Isolation=%u) AGC=%u (event=%p)", SlotName(), m_instanceId,
                   s.aecEnabled, noise, s.voiceEnhance, s.agcEnabled, event);
     return S_OK;
 }
@@ -1190,10 +1190,8 @@ STDMETHODIMP CEngineApo::SetAudioSystemEffectState(GUID effectId, AUDIO_SYSTEMEF
     if (IsEqualGUID(effectId, kEffectAec)) { s.aecEnabled = on; name = L"AEC"; }
     else if (IsEqualGUID(effectId, kEffectNs))
     {
-        // Shown as on while either is on: off switches both off, on brings back the normal one (nothing to do
-        // while Voice Enhance is already on).
-        if (!on) s.nsEnabled = s.voiceEnhance = 0;
-        else if (!s.voiceEnhance) s.nsEnabled = 1;
+        // Shown as on while either is on: off switches both off, on brings back the one that was in use.
+        s.SwitchNoise(on != 0);
         name = L"NS";
     }
     else if (IsEqualGUID(effectId, kEffectAgc)) { s.agcEnabled = on; name = L"AGC"; }

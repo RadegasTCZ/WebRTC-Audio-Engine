@@ -22,7 +22,7 @@ target_compile_definitions(settings_core PUBLIC UNICODE _UNICODE NOMINMAX)
 target_compile_options(settings_core PRIVATE /W4 /guard:cf)
 target_link_libraries(settings_core PUBLIC advapi32 ole32)
 
-# --- RNNoise (speech detector of Voice Enhance): plain C, SSE2 only, no CPU dispatch, weights from a file
+# --- RNNoise (speech detector of Voice Isolation): plain C, SSE2 only, no CPU dispatch, weights from a file
 add_library(rnnoise STATIC
   third_party/rnnoise/detector.c
   third_party/rnnoise/detector.h

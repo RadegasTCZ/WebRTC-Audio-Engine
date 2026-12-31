@@ -21,13 +21,13 @@ namespace webrtc { class AudioBuffer; class EchoControl; class SmoothNs; }
 // 48 kHz, 10 ms blocks, voice path in MONO (like the AEC3 plugin), WebRTC APM order:
 //   input (N ch) -> input gain -> downmix -> cleanup filters (rumble high-pass, hiss low-pass) -> band split ->
 //   [NS analyse (pre-AEC)] -> AEC3 (echo reference from the render loopback) -> NS process ->
-//   band merge -> [Voice Enhance gains] -> AGC2 -> limiter -> [comfort noise] -> every channel
+//   band merge -> [Voice Isolation gains] -> AGC2 -> limiter -> [comfort noise] -> every channel
 // - Every stage always runs; switching a stage on/off crossfades (one block) against a latency-matched
 //   dry path, so toggling never clicks and the overall delay never changes. "AEC off" feeds AEC3 a
 //   silent reference (it stops removing echo, the delay stays the same).
 // - Without a reference (non-Communications streams) AEC3 is skipped and replaced by its exact delay.
 // - All four NS levels run in parallel: a level change is an instant crossfade (no re-adaptation).
-// - Voice Enhance: NS is held at "on, 21 dB, smoothed" (whatever the NS settings say), and RNNoise, listening to
+// - Voice Isolation: NS is held at "on, 21 dB, smoothed" (whatever the NS settings say), and RNNoise, listening to
 //   the signal before NS, turns the NS output down further (VoiceEnhancer.h). That layer's delay is always in
 //   the path. Its model is loaded only when needed: in Prepare, or on the settings watcher thread; until it is
 //   there and has listened for half a second, the smoothed NS alone is heard.
@@ -55,7 +55,7 @@ public:
     static constexpr int kSplitLatency = 46;        // three-band analysis + synthesis
     static constexpr int kAecLatency = 384;         // AEC3 block framing, measured by ProcessorTests [11]
     static constexpr int kNsLatency = 288;          // NS overlap, 96 samples per band * 3
-    static constexpr int kEnhanceLatency = VoiceEnhancer::kLatency;   // 480, Voice Enhance on or off
+    static constexpr int kEnhanceLatency = VoiceEnhancer::kLatency;   // 480, Voice Isolation on or off
     static constexpr int kAlgorithmLatency = kSplitLatency + kAecLatency + kNsLatency + kEnhanceLatency;   // 1198
     static constexpr int kChainLatency = kBlock + kAlgorithmLatency;   // 1678 (35 ms)
     static constexpr int kTotalLatency = 2880;                         // fixed budget: 60 ms
@@ -153,7 +153,7 @@ public:
     static constexpr float kMutedDb = -1.0e30f;
     void Process(const float* in, float* out, int frames, const Settings& s, float inputGainDb = 0.0f) noexcept;
 
-    // Non-RT: rebuild AGC2 / AEC3 if their parameters differ from `s`, load Voice Enhance's model when `s` asks
+    // Non-RT: rebuild AGC2 / AEC3 if their parameters differ from `s`, load Voice Isolation's model when `s` asks
     // for it the first time (settings watcher hook).
     void RequestStageParams(const Settings& s);
     static void OnSettingsChanged(const Settings& s);  // walks all live processors
@@ -275,7 +275,7 @@ private:
     ReferenceRing* m_refRing = nullptr;
     std::atomic<uint64_t> m_refUnderruns{0};     // RT writes, other threads read (logs)
 
-    // Voice Enhance.
+    // Voice Isolation.
     static constexpr int kEnhanceWarmup = 50;     // blocks RNNoise listens before its gains are heard
     std::unique_ptr<VoiceEnhancer> m_enh;         // null until the model is loaded
     Handoff<VoiceEnhancer> m_enhHandoff;

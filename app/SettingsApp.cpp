@@ -476,7 +476,7 @@ namespace
         case W_RUMBLE_LVL: return Editable() && s.hpfEnabled;
         case W_HISS_LVL: return Editable() && s.lpfEnabled;
         case W_AEC_LVL: case W_AEC_ROOM: return Editable() && s.aecEnabled;
-        // Voice Enhance replaces noise suppression: its row keeps its values, but cannot be used meanwhile.
+        // Voice Isolation replaces noise suppression: its row keeps its values, but cannot be used meanwhile.
         case W_NS: return Editable() && !s.voiceEnhance;
         case W_NS_LVL: case W_NS_SMOOTH: return Editable() && s.nsEnabled && !s.voiceEnhance;
         case W_AGC_LVL: return Editable() && s.agcEnabled;
@@ -589,9 +589,9 @@ namespace
             break;
         }
         case W_AEC: Change([](Settings& s) { s.aecEnabled = !s.aecEnabled; }); break;
-        case W_NS: Change([](Settings& s) { s.nsEnabled = !s.nsEnabled; }); break;
+        case W_NS: Change([](Settings& s) { s.nsEnabled = !s.nsEnabled; s.voiceEnhanceResume = 0; }); break;
         case W_NS_SMOOTH: Change([](Settings& s) { s.nsSmooth = !s.nsSmooth; }); break;
-        case W_VE: Change([](Settings& s) { s.voiceEnhance = !s.voiceEnhance; }); break;
+        case W_VE: Change([](Settings& s) { s.voiceEnhance = !s.voiceEnhance; s.voiceEnhanceResume = 0; }); break;
         case W_AGC: Change([](Settings& s) { s.agcEnabled = !s.agcEnabled; }); break;
         case W_LIMITER: Change([](Settings& s) { s.limiterEnabled = !s.limiterEnabled; }); break;
         case W_AEC_LVL: if (segment >= 0) Change([=](Settings& s) { s.aecStrength = static_cast<uint32_t>(segment); }); break;
@@ -728,7 +728,7 @@ namespace
         }
         rowHint(R_SMOOTH, L"less warbling in the remaining noise", W_NS_SMOOTH, 100);
         ui::DrawSwitch(dc, ControlRect(W_NS_SMOOTH), s.nsSmooth, Enabled(W_NS_SMOOTH), t, g_dpi);
-        rowName(R_VE, L"Voice Enhance", edit, 136);
+        rowName(R_VE, L"Voice Isolation", edit, 136);
         rowHint(R_VE, L"stronger, replaces noise suppression", W_VE, 136);
         ui::DrawSwitch(dc, ControlRect(W_VE), s.voiceEnhance, edit, t, g_dpi);
         rowName(R_AGC, L"Automatic gain", edit);
@@ -830,7 +830,7 @@ namespace
     void Key(WPARAM vk)
     {
         if (ui::ListOpen()) { ui::ListKey(vk); return; }
-        // Greyed out meanwhile (e.g. Voice Enhance switched on elsewhere): only move on, never act on the next control.
+        // Greyed out meanwhile (e.g. Voice Isolation switched on elsewhere): only move on, never act on the next control.
         if (!Enabled(g_focus) && vk != VK_TAB) { MoveFocus(+1); return; }
         const bool shift = GetKeyState(VK_SHIFT) < 0;
         const bool seg = g_focus == W_AEC_LVL || g_focus == W_AEC_ROOM || g_focus == W_NS_LVL || g_focus == W_AGC_LVL ||

@@ -29,7 +29,7 @@ Four small files copied from the AEC3-Echo-Canceller plugin (`tools/aec3-build/s
 - the AVX2 matched filter routed to SSE2;
 - an empty field-trial list.
 
-## `third_party/rnnoise/`: RNNoise (voice detection of Voice Enhance)
+## `third_party/rnnoise/`: RNNoise (voice detection of Voice Isolation)
 
 - Upstream: https://gitlab.xiph.org/xiph/rnnoise (mirror: https://github.com/xiph/rnnoise), commit
   `70f1d256acd4b34a572f999a05c87bf00b67730d`.

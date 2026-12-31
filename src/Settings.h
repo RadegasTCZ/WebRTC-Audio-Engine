@@ -21,8 +21,10 @@ struct Settings
     uint32_t nsEnabled = 1;     // WebRTC noise suppression
     uint32_t nsLevel = 1;       // 0 = 6 dB, 1 = 12 dB, 2 = 18 dB, 3 = 21 dB
     uint32_t nsSmooth = 0;      // 1 = noise suppression evens out its gains across neighbouring frequencies (less warbling)
-    uint32_t voiceEnhance = 0;  // 1 = Voice Enhance: replaces noise suppression (nsEnabled, nsLevel and nsSmooth keep
+    uint32_t voiceEnhance = 0;  // 1 = Voice Isolation: replaces noise suppression (nsEnabled, nsLevel and nsSmooth keep
                                 // their values, but are not used) by 21 dB smoothed suppression + RNNoise's voice detection
+    uint32_t voiceEnhanceResume = 0;   // 1 = the one-switch views (tray, Windows Settings) switched Voice Isolation off:
+                                // their switch brings it back. An explicit choice in the full settings clears it.
     uint32_t gainMode = 0;      // mic volume slider in software (effect pack only):
                                 // 0 = auto (not for USB/Bluetooth, whose volume is in hardware), 1 = always, 2 = never
                                 // While AGC2 is on, the slider gain is not applied (AGC sets the level).
@@ -37,6 +39,25 @@ struct Settings
     uint32_t aecRoom = 0;           // echo tail: 0 = small (13 blocks), 1 = medium (20), 2 = large (30)
 
     bool operator==(const Settings&) const = default;
+
+    // Noise suppression and Voice Isolation as ONE switch (tray, Windows Settings): off switches both off, on brings
+    // back the one that was in use.
+    bool NoiseOn() const noexcept { return nsEnabled || voiceEnhance; }
+    void SwitchNoise(bool on) noexcept
+    {
+        if (on == NoiseOn()) return;
+        if (on)
+        {
+            nsEnabled = 1;
+            voiceEnhance = voiceEnhanceResume;
+            voiceEnhanceResume = 0;
+        }
+        else
+        {
+            voiceEnhanceResume = voiceEnhance;
+            nsEnabled = voiceEnhance = 0;
+        }
+    }
 
     // Defaults live in HKLM\SOFTWARE\WebrtcVoiceApo; a microphone with custom settings has its own full
     // set under ...\Devices\{endpoint-guid} (value "Custom" = 1). device = nullptr -> the defaults.

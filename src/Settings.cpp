@@ -128,6 +128,7 @@ namespace
         read(L"NsLevel", s.nsLevel);
         read(L"NsSmooth", s.nsSmooth);
         read(L"VoiceEnhance", s.voiceEnhance);
+        read(L"VoiceEnhanceResume", s.voiceEnhanceResume);
         read(L"GainMode", s.gainMode);
         read(L"AgcEnabled", s.agcEnabled);
         readInt(L"AgcHeadroomDb", s.agcHeadroomDb);
@@ -148,6 +149,7 @@ namespace
         s.nsEnabled = s.nsEnabled ? 1u : 0u;
         s.nsSmooth = s.nsSmooth ? 1u : 0u;
         s.voiceEnhance = s.voiceEnhance ? 1u : 0u;
+        s.voiceEnhanceResume = s.voiceEnhanceResume ? 1u : 0u;
         s.agcEnabled = s.agcEnabled ? 1u : 0u;
         s.limiterEnabled = s.limiterEnabled ? 1u : 0u;
         s.aecEnabled = s.aecEnabled ? 1u : 0u;
@@ -300,6 +302,7 @@ LONG Settings::WriteToRegistry(const Settings& s, const wchar_t* device) noexcep
     put(L"NsLevel", s.nsLevel);
     put(L"NsSmooth", s.nsSmooth);
     put(L"VoiceEnhance", s.voiceEnhance);
+    put(L"VoiceEnhanceResume", s.voiceEnhanceResume);
     put(L"GainMode", s.gainMode);
     put(L"AgcEnabled", s.agcEnabled);
     put(L"AgcHeadroomDb", static_cast<uint32_t>(s.agcHeadroomDb));

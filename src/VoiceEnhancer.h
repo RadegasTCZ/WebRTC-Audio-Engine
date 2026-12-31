@@ -7,7 +7,7 @@
 #include <memory>
 #include <span>
 
-// The two parts of "Voice Enhance" that come after WebRTC's noise suppression. 48 kHz mono, 10 ms blocks.
+// The two parts of "Voice Isolation" that come after WebRTC's noise suppression. 48 kHz mono, 10 ms blocks.
 
 // RNNoise as a DETECTOR: it listens to the signal before noise suppression and only decides how far each
 // frequency is turned down, without a limit: what it does not take for voice goes away completely, and the comfort
