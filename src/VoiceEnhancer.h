@@ -35,7 +35,7 @@ public:
 private:
     VoiceEnhancer() = default;
     struct Free { void operator()(void* p) const noexcept; };
-    std::unique_ptr<void, Free> m_model;            // the weights; the detector state points into them
+    std::unique_ptr<void, Free> m_model;            // the weights; the RNNoise states point into them
     std::unique_ptr<void, Free> m_listen, m_signal, m_fresh;   // the two running states, and how both start
     size_t m_stateSize = 0;
 };

@@ -2,7 +2,8 @@
 
 Author and maintainer: Radek Boruta ([RadegasTCZ](https://github.com/RadegasTCZ))
 
-A Windows 11 microphone **effect pack** (a Voice Clarity-style effect), built on upstream WebRTC audio processing.
+A Windows 11 microphone **effect pack** (a Voice Clarity-style effect), built on upstream WebRTC audio processing
+and, for Voice Isolation, RNNoise (see [Credits](#credits)).
 Once installed, choose **WebRTC Audio Engine** under Settings > System > Sound > (microphone) > Audio enhancements.
 
 Processing chain (48 kHz internally, other rates are resampled; the effect adds a fixed 60 ms of latency, a few ms
@@ -14,11 +15,17 @@ optionally smoothed) or **Voice Isolation** in its place
 used to apply it.
 
 **Voice Isolation** (off by default) is a stronger alternative to noise suppression, which it replaces while it is on.
-It smooths the 21 dB noise suppression across frequency to avoid warbling, and lets the RNNoise neural network
-find the voice: whatever it does not take for voice is removed completely, with no limit (keyboard clicks, for example). In loud noise some voice
+It runs the 21 dB noise suppression with its gains smoothed across frequency (less warbling) and then [RNNoise](https://github.com/xiph/rnnoise), a
+small neural network for speech, on the result. RNNoise listens to the microphone before noise suppression, where
+voice and noise are still as they are, and removes whatever it does not take for voice completely, with no limit
+(keyboard clicks, for example). In loud noise some voice
 can be lost with it, and it does not remove other people's voices. A very quiet noise (-90 dBFS) shaped like the room's keeps the pauses from becoming digital
-silence; a muted microphone stays silent. The separate **Smooth** switch (also off by default) applies only the
+silence; a muted microphone stays silent. On speakers, when both sides talk at once, echo cancellation already takes
+something out of your voice, and Voice Isolation may then take the rest for noise and cut more of it: use headphones, or
+normal noise suppression if that matters more to you. The separate **Smooth** switch (also off by default) applies only the
 smoothing to normal noise suppression.
+The tray flyout and Windows Settings have one noise suppression switch for both: off switches Voice Isolation off
+too, on brings back the one that was in use. Voice Isolation itself is switched in the settings window.
 
 It covers DEFAULT, COMMUNICATIONS and SPEECH capture streams. Because the echo reference is everything the PC
 plays, it also removes game or music audio that leaks into a headset mic, which an app's own echo cancellation
@@ -158,6 +165,16 @@ The MSI copies the signed packages to Program Files\WebrtcAudioEngine\Driver, to
 self-made, as in builds made with these scripts), installs the packages and restarts Windows Audio (a repair of
 the same version leaves Windows Audio running). It is the only "Installed apps" entry: removing it removes the drivers, the settings app and any
 certificate trust it added (settings are kept). An upgrade removes the old version first. Requires Windows 11 x64.
+
+## Credits
+- [RNNoise](https://github.com/xiph/rnnoise) by Jean-Marc Valin and the Xiph.Org Foundation: the neural network and the
+  processing behind Voice Isolation, with its trained light model. The method is described in J.-M. Valin,
+  [A Hybrid DSP/Deep Learning Approach to Real-Time Full-Band Speech Enhancement](https://arxiv.org/abs/1709.08243).
+- [WebRTC](https://webrtc.org) by the WebRTC project authors: echo cancellation (AEC3), noise suppression and
+  automatic gain (AGC2).
+- [SpeexDSP](https://github.com/xiph/speexdsp) (Xiph.Org Foundation): the resampler. Also used: Abseil and PFFFT.
+
+These projects are not affiliated with this one and do not endorse it.
 
 ## Licence
 Copyright (C) 2026 Radek Boruta (RadegasTCZ). GPL-3.0-or-later (see `LICENSE`). The binaries also contain WebRTC (BSD-3-Clause + patent grant), Abseil

@@ -103,7 +103,8 @@ if ($AecRoom) { & $dw 'AecRoom' ([array]::IndexOf(@('small', 'medium', 'large'),
 $get = { param($n, $d) $v = $k.GetValue($n); if ($null -eq $v) { $d } else { [int]$v } }
 $st = { param($v) if ($v) { 'on' } else { 'off' } }
 $cur = @((& $get 'AgcHeadroomDb' 5), (& $get 'AgcMaxGainDb' 30), (& $get 'AgcSpeedDbPerSec' 6), (& $get 'AgcNoiseCeilingDbfs' -50))
-$presetName = ($presets.Keys | Where-Object { (Compare-Object $presets[$_] $cur) -eq $null } | Select-Object -First 1) ?? 'custom'
+$presetName = $presets.Keys | Where-Object { (Compare-Object $presets[$_] $cur) -eq $null } | Select-Object -First 1
+if (-not $presetName) { $presetName = 'custom' }
 $cl = & $get 'CleanupFilters' -1; if ($cl -lt 0) { $cl = 2 + (& $get 'HpfEnabled' 1) }   # default: hiss on + rumble
 Write-Host ("Bypass {0} | AEC {13} ({14}, {17} room) | Cleanup {15} (rumble {2}, hiss {16}) | NS {3} @ {4} dB (smooth {18}) | Voice Isolation {19} | AGC {5} ({6}: headroom {7}, max {8}, speed {9}, noise {10}) | Limiter {11} | Slider gain {12}" -f `
     (& $st (& $get 'Bypass' 0)), '', $levels[(& $get 'RumbleLevel' 1)], (& $st (& $get 'NsEnabled' 1)),
@@ -112,4 +113,5 @@ Write-Host ("Bypass {0} | AEC {13} ({14}, {17} room) | Cleanup {15} (rumble {2},
     (& $st (& $get 'AecEnabled' 1)), @('gentle', 'normal', 'strong')[(& $get 'AecStrength' 1)],
     @('off', 'rumble', 'hiss', 'both')[$cl], $levels[(& $get 'HissLevel' 0)], @('small', 'medium', 'large')[(& $get 'AecRoom' 0)],
     (& $st (& $get 'NsSmooth' 0)), (& $st (& $get 'VoiceEnhance' 0)))
+if (& $get 'VoiceEnhance' 0) { Write-Host 'Voice Isolation is on: it replaces NS, whose settings are only kept (switch it off with -VoiceIsolation off).' }
 $k.Close()

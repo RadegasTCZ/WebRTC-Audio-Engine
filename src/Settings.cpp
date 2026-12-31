@@ -149,7 +149,7 @@ namespace
         s.nsEnabled = s.nsEnabled ? 1u : 0u;
         s.nsSmooth = s.nsSmooth ? 1u : 0u;
         s.voiceEnhance = s.voiceEnhance ? 1u : 0u;
-        s.voiceEnhanceResume = s.voiceEnhanceResume ? 1u : 0u;
+        if (s.voiceEnhanceResume > 2) s.voiceEnhanceResume = 0;
         s.agcEnabled = s.agcEnabled ? 1u : 0u;
         s.limiterEnabled = s.limiterEnabled ? 1u : 0u;
         s.aecEnabled = s.aecEnabled ? 1u : 0u;
@@ -212,7 +212,7 @@ namespace
         }
         else
         {
-            // Coalesce bursts (the app writes ~19 values per change; a script may flip values in a loop): every
+            // Coalesce bursts (the app writes ~20 values per change; a script may flip values in a loop): every
             // value written during this pause is picked up by the one read below, so stages are rebuilt once.
             // Before taking the lock, so nobody waits on it meanwhile.
             Sleep(150);
@@ -273,7 +273,12 @@ Settings Settings::ReadFromRegistry(const wchar_t* device) noexcept
     Settings s;
     ReadValues(settings::kRegistryPath, s);           // defaults for every microphone
     if (IsDeviceCustom(device))
+    {
+        // Its own set may have been saved by v0.14.334 or older, which did not know these: missing there means off,
+        // not "as in the defaults".
+        s.nsSmooth = s.voiceEnhance = s.voiceEnhanceResume = 0;
         ReadValues(DevicePath(device).c_str(), s);    // this microphone's own values
+    }
     return Sanitised(s);
 }
 

@@ -10,7 +10,8 @@
 
 // Modified copy of WebRTC's modules/audio_processing/ns/noise_suppressor.cc (see third_party/UPSTREAM.md for the
 // revision). Changes, 2026: the class is called SmoothNs; Process() can smooth the applied gains over frequency
-// (SmoothGains); the learnt noise spectrum can be read. With smoothing off the output is bit-identical to the
+// (SmoothGains); the learnt noise spectrum can be read; the capture-output switch
+// (SetCaptureOutputUsage) is removed. With smoothing off the output is bit-identical to the
 // original (ProcessorTests).
 
 #include "SmoothNs.h"

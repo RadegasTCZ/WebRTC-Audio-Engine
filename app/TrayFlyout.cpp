@@ -418,8 +418,9 @@ namespace
             detail = buf;
             return ui::Dot::Lit;
         case ROW_NS:
-            if (g_speech) { detail = L"Holding the noise profile (speech)"; return ui::Dot::Hold; }
-            detail = L"Learning the background noise";
+            if (s.voiceEnhance) detail = L"Voice Isolation \x00B7 ";   // which of the two the switch stands for
+            if (g_speech) { detail += L"Holding the noise profile (speech)"; return ui::Dot::Hold; }
+            detail += L"Learning the background noise";
             return ui::Dot::Lit;
         case ROW_AGC:
         {

@@ -21,7 +21,7 @@ namespace webrtc { class AudioBuffer; class EchoControl; class SmoothNs; }
 // 48 kHz, 10 ms blocks, voice path in MONO (like the AEC3 plugin), WebRTC APM order:
 //   input (N ch) -> input gain -> downmix -> cleanup filters (rumble high-pass, hiss low-pass) -> band split ->
 //   [NS analyse (pre-AEC)] -> AEC3 (echo reference from the render loopback) -> NS process ->
-//   band merge -> [Voice Isolation gains] -> AGC2 -> limiter -> [comfort noise] -> every channel
+//   band merge -> [Voice Isolation: RNNoise] -> AGC2 -> limiter -> [comfort noise] -> every channel
 // - Every stage always runs; switching a stage on/off crossfades (one block) against a latency-matched
 //   dry path, so toggling never clicks and the overall delay never changes. "AEC off" feeds AEC3 a
 //   silent reference (it stops removing echo, the delay stays the same).

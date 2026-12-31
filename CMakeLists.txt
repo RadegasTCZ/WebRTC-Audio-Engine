@@ -13,6 +13,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Static CRT: audiodg must not depend on a VC++ redistributable being installed.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# WebRTC's checks keep __FILE__ in the binary: trim the build folder's path from it.
+cmake_path(GET CMAKE_SOURCE_DIR PARENT_PATH workspace_dir)
+cmake_path(NATIVE_PATH workspace_dir workspace_native)
+cmake_path(NATIVE_PATH CMAKE_SOURCE_DIR source_native)
+add_compile_options("/d1trimfile:${source_native}\\..\\" "/d1trimfile:${workspace_native}\\")
+
 # --- Upstream WebRTC (AEC3, NS, AGC2, limiter), built from pinned sources (scripts/Fetch-Upstream.ps1)
 include(cmake/WebrtcUpstream.cmake)
 
@@ -22,7 +28,7 @@ target_compile_definitions(settings_core PUBLIC UNICODE _UNICODE NOMINMAX)
 target_compile_options(settings_core PRIVATE /W4 /guard:cf)
 target_link_libraries(settings_core PUBLIC advapi32 ole32)
 
-# --- RNNoise (speech detector of Voice Isolation): plain C, SSE2 only, no CPU dispatch, weights from a file
+# --- RNNoise (second stage of Voice Isolation): plain C, SSE2 only, no CPU dispatch, weights from a resource
 add_library(rnnoise STATIC
   third_party/rnnoise/detector.c
   third_party/rnnoise/detector.h

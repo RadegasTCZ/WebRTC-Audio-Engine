@@ -8,6 +8,7 @@ the full texts follow.
 
   Component                                   Licence                      Revision
   WebRTC (audio processing: AEC3, NS, AGC2)    BSD-3-Clause + patent grant  b58dcf8fec3ad5291fb99c7e29650737ae7db953
+    incl. a modified copy of ns/noise_suppressor  same licence (src/SmoothNs)
     incl. common_audio/third_party/ooura       Ooura FFT licence
     incl. common_audio/third_party/spl_sqrt_floor  permissive (see below)
   Abseil C++                                   Apache-2.0                   972e4ab4a076fca3adbba69b64f2fcdbc78d0e52
@@ -172,7 +173,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ==============================================================================
-RNNoise (xiph/rnnoise, voice detection of Voice Isolation, with its light model) - COPYING
+RNNoise (xiph/rnnoise, used by Voice Isolation, with its light model) - COPYING
 ==============================================================================
 
 Copyright (c) 2007-2017, 2024 Jean-Marc Valin
@@ -207,6 +208,11 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Single files of RNNoise that are built into the binaries name further copyright holders, under BSD terms:
+  Copyright (c) 2007-2008 CSIRO
+  Copyright (c) 2008-2011 Octasic Inc.
+  Copyright (c) 2018 Gregor Richards
 
 
 ==============================================================================

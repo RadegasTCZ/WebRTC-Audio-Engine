@@ -22,9 +22,9 @@ struct Settings
     uint32_t nsLevel = 1;       // 0 = 6 dB, 1 = 12 dB, 2 = 18 dB, 3 = 21 dB
     uint32_t nsSmooth = 0;      // 1 = noise suppression evens out its gains across neighbouring frequencies (less warbling)
     uint32_t voiceEnhance = 0;  // 1 = Voice Isolation: replaces noise suppression (nsEnabled, nsLevel and nsSmooth keep
-                                // their values, but are not used) by 21 dB smoothed suppression + RNNoise's voice detection
-    uint32_t voiceEnhanceResume = 0;   // 1 = the one-switch views (tray, Windows Settings) switched Voice Isolation off:
-                                // their switch brings it back. An explicit choice in the full settings clears it.
+                                // their values, but are not used) by 21 dB smoothed suppression + RNNoise
+    uint32_t voiceEnhanceResume = 0;   // not 0 = the one-switch views (tray, Windows Settings) switched Voice Isolation off:
+                                // their switch brings it back, with nsEnabled as it was (1 = on, 2 = off). An explicit choice in the full settings clears it.
     uint32_t gainMode = 0;      // mic volume slider in software (effect pack only):
                                 // 0 = auto (not for USB/Bluetooth, whose volume is in hardware), 1 = always, 2 = never
                                 // While AGC2 is on, the slider gain is not applied (AGC sets the level).
@@ -48,13 +48,13 @@ struct Settings
         if (on == NoiseOn()) return;
         if (on)
         {
-            nsEnabled = 1;
-            voiceEnhance = voiceEnhanceResume;
+            nsEnabled = voiceEnhanceResume == 2 ? 0u : 1u;
+            voiceEnhance = voiceEnhanceResume ? 1u : 0u;
             voiceEnhanceResume = 0;
         }
         else
         {
-            voiceEnhanceResume = voiceEnhance;
+            voiceEnhanceResume = !voiceEnhance ? 0u : nsEnabled ? 1u : 2u;
             nsEnabled = voiceEnhance = 0;
         }
     }

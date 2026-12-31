@@ -1,5 +1,5 @@
 /* init_rnnoise() is upstream RNNoise code, BSD-3-Clause, see ../COPYING. */
-/* Noise Suppression local file (not upstream). init_rnnoise() copied verbatim from upstream
+/* Local file (not upstream), from the companion Noise Suppression plugin. init_rnnoise() copied verbatim from upstream
    rnnoise_data.c (model 0a8755f8; identical in rnnoise_data_little.c) - everything from the line
    "#ifndef DUMP_BINARY_WEIGHTS" to the end of that file. The weight arrays (#ifndef USE_WEIGHTS_FILE)
    are not copied: this build always loads weights from a blob (USE_WEIGHTS_FILE). */

@@ -276,7 +276,7 @@ static void TestNoiseSwitch()
                 EXPECT(!s.nsEnabled && !s.voiceEnhance && !s.NoiseOn(), "ns %u ve %u: not off", ns, ve);
                 s.SwitchNoise(false);   // off twice must not forget
                 s.SwitchNoise(true);
-                EXPECT(s.nsEnabled && s.voiceEnhance == ve && s.NoiseOn(), "ns %u ve %u: came back as ns %u ve %u", ns, ve, s.nsEnabled, s.voiceEnhance);
+                EXPECT(s.nsEnabled == ns && s.voiceEnhance == ve && s.NoiseOn(), "ns %u ve %u: came back as ns %u ve %u", ns, ve, s.nsEnabled, s.voiceEnhance);
                 s.SwitchNoise(true);
                 EXPECT(s.voiceEnhance == ve, "on twice changed Voice Isolation");
             }
@@ -285,6 +285,76 @@ static void TestNoiseSwitch()
     never.nsEnabled = 0;
     never.SwitchNoise(true);
     EXPECT(never.nsEnabled && !never.voiceEnhance, "Voice Isolation came on although it was never used");
+}
+
+// Settings in the registry. HKLM is redirected to a scratch key for this process only: the real settings are not touched.
+static void TestSettingsRegistry()
+{
+    std::printf("settings: old per-microphone sets, new values survive saving\n");
+    const wchar_t* const kScratch = L"Software\\WebrtcAudioEngine-ProcessorTests";
+    const wchar_t* const kMic = L"{00000000-1111-2222-3333-444444444444}";
+    RegDeleteTreeW(HKEY_CURRENT_USER, kScratch);
+    HKEY root = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kScratch, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &root, nullptr) != ERROR_SUCCESS ||
+        RegOverridePredefKey(HKEY_LOCAL_MACHINE, root) != ERROR_SUCCESS)
+    {
+        EXPECT(false, "no scratch key");
+        if (root) RegCloseKey(root);
+        return;
+    }
+    const auto put = [](const std::wstring& path, const wchar_t* name, DWORD v) {
+        HKEY k = nullptr;
+        RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &k, nullptr);
+        RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+        RegCloseKey(k);
+    };
+    const std::wstring base = settings::kRegistryPath, mic = base + L"\\Devices\\" + kMic;
+    // The defaults use the new features; this microphone's own set was saved by v0.14.334, which did not know them.
+    put(base, L"VoiceEnhance", 1); put(base, L"NsSmooth", 1); put(base, L"VoiceEnhanceResume", 1);
+    put(mic, L"Custom", 1); put(mic, L"NsEnabled", 0); put(mic, L"NsLevel", 2);
+    Settings s = Settings::ReadFromRegistry(kMic);
+    EXPECT(!s.nsEnabled && s.nsLevel == 2, "the microphone's own values were not read");
+    EXPECT(!s.voiceEnhance && !s.nsSmooth && !s.voiceEnhanceResume, "an old set took Voice Isolation %u / Smooth %u / resume %u from the defaults",
+           s.voiceEnhance, s.nsSmooth, s.voiceEnhanceResume);
+    // Without its own settings a microphone does follow the defaults.
+    put(mic, L"Custom", 0);
+    s = Settings::ReadFromRegistry(kMic);
+    EXPECT(s.voiceEnhance && s.nsSmooth, "a microphone without its own settings does not follow the defaults");
+    // Off in the tray, saved, read again (e.g. after a restart), on: everything as it was.
+    for (uint32_t ns = 0; ns < 2; ++ns)
+    {
+        Settings a{};
+        a.nsEnabled = ns; a.voiceEnhance = 1; a.nsSmooth = 1;
+        a.SwitchNoise(false);
+        EXPECT(Settings::WriteToRegistry(a) == ERROR_SUCCESS, "not saved");
+        Settings b = Settings::ReadFromRegistry();
+        EXPECT(b == a, "read back different");
+        b.SwitchNoise(true);
+        EXPECT(b.nsEnabled == ns && b.voiceEnhance && b.nsSmooth, "ns %u: came back as ns %u, Voice Isolation %u", ns, b.nsEnabled, b.voiceEnhance);
+    }
+    RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
+    RegCloseKey(root);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kScratch);
+}
+
+// The audio thread's stack belongs to Windows' audio process (512 KB by default there): stay far below it.
+static void TestStackUse()
+{
+    std::printf("Voice Isolation runs on a thread with only 128 KB of stack\n");
+    struct Work { VoiceProcessor vp; std::vector<float> x, y; Settings s; } w;
+    w.s = EnhanceOnly();
+    w.s.agcEnabled = w.s.limiterEnabled = w.s.hpfEnabled = w.s.lpfEnabled = 1;
+    w.vp.Prepare(kCh, 48000, w.s);
+    w.x = Noise(48000, -30.0f, 41);
+    w.y.resize(w.x.size());
+    const HANDLE t = CreateThread(nullptr, 128 * 1024, [](void* p) -> DWORD {
+        auto& k = *static_cast<Work*>(p);
+        for (size_t f = 0; f + 480 <= 48000; f += 480) k.vp.Process(&k.x[f * kCh], &k.y[f * kCh], 480, k.s);
+        return 7;
+    }, &w, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    DWORD code = 0;
+    if (t) { WaitForSingleObject(t, INFINITE); GetExitCodeThread(t, &code); CloseHandle(t); }
+    EXPECT(code == 7 && AllFinite(w.y), "did not finish (a stack overflow ends the whole test program)");
 }
 
 // Our two-input version must BE RNNoise: with the same sound on both inputs (the processed one 10 ms later, as RNNoise
@@ -329,7 +399,7 @@ static void TestSplitRnnoise()
 
 static void TestVoiceEnhance()
 {
-    std::printf("Voice Isolation: detector gains, model failure, live switching, comfort noise, mute, bypass\n");
+    std::printf("Voice Isolation: RNNoise layer, model failure, live switching, comfort noise, mute, bypass\n");
     const int frames = 48000 * 6;
     const size_t half = static_cast<size_t>(frames / 2) * kCh;
     const auto noise = Noise(frames, -45.0f, 31);
@@ -360,7 +430,7 @@ static void TestVoiceEnhance()
         for (size_t i = 960; i < x.size(); ++i) worst = std::max(worst, std::fabs(y[i] - hp[i - 480]));
         EXPECT(worst < 1e-6f, "with gains of 1 the output differs from the delayed input by %g", worst);
         // How far it turns down: no limit, so far more than the 40 dB it once stopped at in a pause.
-        // The detector hears "noise" or "voice", the sound it works on is always the same noise.
+        // RNNoise hears "noise" or "voice" on its listening input, the sound it works on is always the same noise.
         std::vector<float> voice(x.size());
         for (size_t i = 0; i < voice.size(); ++i)
             for (int h = 1; h <= 20; ++h)
@@ -2050,6 +2120,8 @@ int main()
 
     TestSmoothNs();
     TestNoiseSwitch();
+    TestSettingsRegistry();
+    TestStackUse();
     TestSplitRnnoise();
     TestVoiceEnhance();
     TestSlideBeyondMicDelay();
