@@ -9,15 +9,15 @@
 
 // The two parts of "Voice Isolation" that come after WebRTC's noise suppression. 48 kHz mono, 10 ms blocks.
 
-// RNNoise as a DETECTOR: it listens to the signal before noise suppression and only decides how far each
-// frequency is turned down, without a limit: what it does not take for voice goes away completely, and the comfort
-// noise below is what is left in pauses. Those gains are applied to the noise suppressor's output.
+// RNNoise, its own code, with two inputs: it listens to the signal before noise suppression, where it hears voice and
+// noise as they are, and does its usual processing (pitch filter, band gains) on the noise suppressor's output. No
+// limit to how far it turns down: the comfort noise below is what is left in pauses.
+// One difference to RNNoise on its own: it looks 6 ms ahead instead of 10, to stay within the fixed latency.
 class VoiceEnhancer
 {
 public:
     static constexpr int kBlock = 480, kWindow = 960, kBins = kWindow / 2 + 1;
     static constexpr int kLatency = kBlock;       // `out` is `in` this many samples later
-    static constexpr float kCloseFactor = 0.8f;   // a gain opens at once, and falls at most this much per block
 
     // Non-RT (allocates, copies the model). nullptr = no memory or no usable model; never throws.
     static std::unique_ptr<VoiceEnhancer> Create() noexcept;
@@ -36,9 +36,8 @@ private:
     VoiceEnhancer() = default;
     struct Free { void operator()(void* p) const noexcept; };
     std::unique_ptr<void, Free> m_model;            // the weights; the detector state points into them
-    std::unique_ptr<void, Free> m_state, m_fresh;   // running state, and a copy of it as it was at the start
+    std::unique_ptr<void, Free> m_listen, m_signal, m_fresh;   // the two running states, and how both start
     size_t m_stateSize = 0;
-    std::array<float, kBlock> m_prev{}, m_tail{};
 };
 
 // Very quiet noise with the colour of the room's own noise, so that programs never see digital silence.

@@ -28,7 +28,7 @@ namespace webrtc { class AudioBuffer; class EchoControl; class SmoothNs; }
 // - Without a reference (non-Communications streams) AEC3 is skipped and replaced by its exact delay.
 // - All four NS levels run in parallel: a level change is an instant crossfade (no re-adaptation).
 // - Voice Isolation: NS is held at "on, 21 dB, smoothed" (whatever the NS settings say), and RNNoise, listening to
-//   the signal before NS, turns the NS output down further (VoiceEnhancer.h). That layer's delay is always in
+//   the signal before NS, processes the NS output (VoiceEnhancer.h). That layer's delay is always in
 //   the path. Its model is loaded only when needed: in Prepare, or on the settings watcher thread; until it is
 //   there and has listened for half a second, the smoothed NS alone is heard.
 // - AGC2 / AEC3 parameter changes rebuild those stages on the settings watcher thread (they allocate);

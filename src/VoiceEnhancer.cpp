@@ -57,9 +57,10 @@ std::unique_ptr<VoiceEnhancer> VoiceEnhancer::Create() noexcept
     // happen on the audio thread.
     e->m_stateSize = static_cast<size_t>(rnn_detect_size());
     e->m_model.reset(std::malloc(blob.size()));
-    e->m_state.reset(std::malloc(e->m_stateSize));
+    e->m_listen.reset(std::malloc(e->m_stateSize));
+    e->m_signal.reset(std::malloc(e->m_stateSize));
     e->m_fresh.reset(std::malloc(e->m_stateSize));
-    if (!e->m_model || !e->m_state || !e->m_fresh) return nullptr;
+    if (!e->m_model || !e->m_listen || !e->m_signal || !e->m_fresh) return nullptr;
     std::memcpy(e->m_model.get(), blob.data(), blob.size());
     if (rnn_detect_init(e->m_fresh.get(), e->m_model.get(), static_cast<int>(blob.size())) != 0) return nullptr;
     e->Reset();
@@ -77,56 +78,44 @@ std::unique_ptr<VoiceEnhancer> VoiceEnhancer::Create() noexcept
 
 void VoiceEnhancer::Reset() noexcept
 {
-    std::memcpy(m_state.get(), m_fresh.get(), m_stateSize);
-    m_prev.fill(0.0f);
-    m_tail.fill(0.0f);
+    std::memcpy(m_listen.get(), m_fresh.get(), m_stateSize);
+    std::memcpy(m_signal.get(), m_fresh.get(), m_stateSize);
 }
 
 void VoiceEnhancer::Process(const float* detect, const float* in, float* out) noexcept
 {
-    std::array<float, kBlock> x;
-    std::array<float, kBins> gain{};
-    // Should never happen, but one NaN or absurd sample would stay in the detector's filters and hold its gains
-    // down for the rest of the stream: start it afresh and turn nothing down in this block.
-    bool sane = true;
+    std::array<float, kBlock> d, x;
+    // Should never happen, but one NaN or absurd sample would stay in RNNoise's filters and hold its gains down for
+    // the rest of the stream: that input counts as silence in this block, and its state starts afresh.
+    bool saneD = true, saneX = true;
     for (int i = 0; i < kBlock; ++i)
     {
-        sane &= std::fabs(detect[i]) < 1e6f;    // false for NaN too
-        x[i] = detect[i] * 32768.0f;            // RNNoise works in 16-bit range
+        saneD &= std::fabs(detect[i]) < 1e6f;    // false for NaN too
+        saneX &= std::fabs(in[i]) < 1e6f;
+        d[i] = detect[i] * 32768.0f;             // RNNoise works in 16-bit range
+        x[i] = in[i] * 32768.0f;
     }
-    if (sane)
+    if (!saneD)
     {
-        const float voice = rnn_detect_gains(m_state.get(), x.data(), gain.data(), kCloseFactor);
-        float sum = 0.0f;
-        for (float g : gain) sum += g;
-        sane = std::isfinite(sum) && std::isfinite(voice);
+        std::memcpy(m_listen.get(), m_fresh.get(), m_stateSize);
+        d.fill(0.0f);
     }
-    if (!sane)
+    if (!saneX)
     {
-        std::memcpy(m_state.get(), m_fresh.get(), m_stateSize);
-        gain.fill(1.0f);
+        std::memcpy(m_signal.get(), m_fresh.get(), m_stateSize);
+        x.fill(0.0f);
     }
-
-    std::array<float, kWindow> w;
+    const float voice = rnn_split_process(m_listen.get(), m_signal.get(), d.data(), x.data(), out);
+    float check = voice;
     for (int i = 0; i < kBlock; ++i)
     {
-        w[i] = m_prev[i] * kSine[i];
-        w[kBlock + i] = in[i] * kSine[kBlock + i];
-        m_prev[i] = in[i];
+        check += std::fabs(out[i]);
+        out[i] /= 32768.0f;
     }
-    std::array<float, 2 * kBins> spec;   // real, imaginary, real, ...
-    rnn_detect_fft(spec.data(), w.data());
-    for (int k = 0; k < kBins; ++k)
+    if (!std::isfinite(check))
     {
-        const float g = std::clamp(gain[k], 0.0f, 1.0f);
-        spec[2 * k] *= g;
-        spec[2 * k + 1] *= g;
-    }
-    rnn_detect_ifft(w.data(), spec.data());
-    for (int i = 0; i < kBlock; ++i)
-    {
-        out[i] = m_tail[i] + w[i] * kSine[i];
-        m_tail[i] = w[kBlock + i] * kSine[kBlock + i];
+        Reset();
+        std::fill_n(out, kBlock, 0.0f);
     }
 }
 

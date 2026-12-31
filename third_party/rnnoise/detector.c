@@ -3,8 +3,8 @@
    Copyright (c) 2017 Mozilla
    Copyright (c) 2026 RadegasTCZ
    Local file of WebRTC Audio Engine (not upstream), with parts of upstream's denoise.c; BSD-3-Clause, see COPYING. */
-/* Includes upstream's denoise.c (unmodified) to reach its static functions; rnn_detect_gains follows its
-   rnnoise_process_frame up to the point where that starts to change the audio. */
+/* Includes upstream's denoise.c (unmodified) to reach its static functions; rnn_split_process is its
+   rnnoise_process_frame, line by line, with two inputs instead of one. */
 #include "src/denoise.c"
 #include "detector.h"
 
@@ -43,33 +43,40 @@ int rnn_detect_init(void *state, const void *model, int model_size) {
   return ret;
 }
 
-float rnn_detect_gains(void *state, const float *in, float *gains, float close_factor) {
+float rnn_split_process(void *listen, void *signal, const float *detect, const float *in, float *out) {
   static const float a_hp[2] = {-1.99599, 0.99600};
   static const float b_hp[2] = {-2, 1};
-  DenoiseState *st = (DenoiseState *)state;
+  DenoiseState *st = (DenoiseState *)listen, *sg = (DenoiseState *)signal;
   kiss_fft_cpx X[FREQ_SIZE], P[FREQ_SIZE];
-  float x[FRAME_SIZE], Ex[NB_BANDS], Ep[NB_BANDS], Exp[NB_BANDS], features[NB_FEATURES], g[NB_BANDS];
-  float vad = 0;
-  int i;
-  rnn_biquad(x, st->mem_hp_x, in, b_hp, a_hp, FRAME_SIZE);
-  if (rnn_compute_frame_features(st, X, P, Ex, Ep, Exp, features, x)) {   /* silence */
-    for (i = 0; i < FREQ_SIZE; i++) gains[i] = 1.f;
-    RNN_COPY(st->delayed_Ex, Ex, NB_BANDS);
-    return 0;
+  float x[FRAME_SIZE], Ex[NB_BANDS], Ep[NB_BANDS], Exp[NB_BANDS], features[NB_FEATURES], g[NB_BANDS], gs[NB_BANDS];
+  float gf[FREQ_SIZE] = {1};
+  float vad_prob = 0;
+  int i, silence;
+  /* Listen. */
+  rnn_biquad(x, st->mem_hp_x, detect, b_hp, a_hp, FRAME_SIZE);
+  silence = rnn_compute_frame_features(st, X, P, Ex, Ep, Exp, features, x);
+  if (!silence) {
+    compute_rnn(&st->model, &st->rnn, g, &vad_prob, features, st->arch);
   }
-  compute_rnn(&st->model, &st->rnn, g, &vad, features, st->arch);
-  for (i = 0; i < NB_BANDS; i++) {
-    g[i] = MAX16(g[i], close_factor * st->lastg[i]);
-    /* As upstream: when the energy rises, the slow closing starts from a lower gain. Otherwise a band that is open
-       for the voice lets a sudden sound (a key press) through while it slides shut. */
-    st->lastg[i] = MIN16(1.f, g[i] * (st->delayed_Ex[i] + 1e-3) / (Ex[i] + 1e-3));
+  /* Upstream's delayed_Ex is the energy one frame back, as here. */
+  for (i = 0; i < NB_BANDS && !silence; i++) {
+    gs[i] = MAX16(g[i], .6f * st->lastg[i]);
+    st->lastg[i] = MIN16(1.f, gs[i] * (st->delayed_Ex[i] + 1e-3) / (Ex[i] + 1e-3));
   }
   RNN_COPY(st->delayed_Ex, Ex, NB_BANDS);
-  interp_band_gain(gains, g);
-  /* Upstream fills the bins below 20 kHz only (its memset counts bytes, not floats): no gain above. */
-  for (i = eband20ms[NB_BANDS + 1]; i < FREQ_SIZE; i++) gains[i] = 0;
-  return vad;
+  /* Process: the other signal's own spectrum and pitch (upstream's delayed_X, delayed_P, ...). */
+  rnn_biquad(x, sg->mem_hp_x, in, b_hp, a_hp, FRAME_SIZE);
+  rnn_compute_frame_features(sg, X, P, Ex, Ep, Exp, features, x);
+  if (!silence) {
+    rnn_pitch_filter(X, P, Ex, Ep, Exp, g);
+    interp_band_gain(gf, gs);
+    for (i = 0; i < FREQ_SIZE; i++) {
+      X[i].r *= gf[i];
+      X[i].i *= gf[i];
+    }
+  }
+  frame_synthesis(sg, out, X);
+  return vad_prob;
 }
 
-void rnn_detect_fft(float *out, const float *in) { forward_transform((kiss_fft_cpx *)out, in); }
 void rnn_detect_ifft(float *out, const float *in) { inverse_transform(out, (const kiss_fft_cpx *)in); }

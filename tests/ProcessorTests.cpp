@@ -6,6 +6,9 @@
 #include "../src/Telemetry.h"
 #include "../src/SmoothNs.h"
 #include "../src/VoiceEnhancer.h"
+#include "../third_party/rnnoise/detector.h"
+extern "C" float rnnoise_process_frame(struct DenoiseState* st, float* out, const float* in);   // upstream
+extern "C" void rnn_biquad(float* y, float mem[2], const float* x, const float* b, const float* a, int n);
 #include "modules/audio_processing/ns/noise_suppressor.h"
 #include "rtc_base/cpu_info.h"
 #include <memory>
@@ -284,6 +287,46 @@ static void TestNoiseSwitch()
     EXPECT(never.nsEnabled && !never.voiceEnhance, "Voice Isolation came on although it was never used");
 }
 
+// Our two-input version must BE RNNoise: with the same sound on both inputs (the processed one 10 ms later, as RNNoise
+// delays it inside), every sample equals upstream's rnnoise_process_frame.
+static void TestSplitRnnoise()
+{
+    std::printf("RNNoise with two inputs = upstream's rnnoise_process_frame, bit for bit\n");
+    const HRSRC res = FindResourceW(nullptr, L"RNNOISE_LIGHT", MAKEINTRESOURCEW(10));
+    const void* model = res ? LockResource(LoadResource(nullptr, res)) : nullptr;
+    EXPECT(model != nullptr, "no model");
+    if (!model) return;
+    const int size = static_cast<int>(SizeofResource(nullptr, res));
+    std::vector<char> whole(static_cast<size_t>(rnn_detect_size())), listen(whole.size()), signal(whole.size());
+    for (auto* s : {&whole, &listen, &signal}) EXPECT(rnn_detect_init(s->data(), model, size) == 0, "init failed");
+    std::mt19937 rng(77);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> prev(480, 0.0f), x(480), a(480), b(480);
+    int different = 0;
+    double energy = 0;
+    size_t t = 0;
+    for (int block = 0; block < 1000; ++block)
+    {
+        // silence, a voice-like sound with pauses, noise that comes and goes, clicks
+        for (auto& v : x)
+        {
+            double s = 0;
+            if (block > 20 && block % 200 < 130)
+                for (int h = 1; h <= 20; ++h) s += 2000.0 / h * std::sin(2 * 3.14159265 * (120.0 + block / 20) * h * t / 48000.0);
+            if (block > 20 && block % 300 < 250) s += 100.0f * g(rng);
+            if (block > 20 && block % 37 == 0) s += 5000.0f * g(rng) * std::exp(-static_cast<double>(t % 480) / 100.0);
+            v = static_cast<float>(s);
+            ++t;
+        }
+        const float pa = rnnoise_process_frame(reinterpret_cast<struct DenoiseState*>(whole.data()), a.data(), x.data());
+        const float pb = rnn_split_process(listen.data(), signal.data(), x.data(), prev.data(), b.data());
+        if (pa != pb || std::memcmp(a.data(), b.data(), 480 * sizeof(float)) != 0) ++different;
+        for (float v : a) energy += v * v;
+        prev = x;
+    }
+    EXPECT(different == 0 && energy > 0, "%d of 1000 blocks differ (energy %g)", different, energy);
+}
+
 static void TestVoiceEnhance()
 {
     std::printf("Voice Isolation: detector gains, model failure, live switching, comfort noise, mute, bypass\n");
@@ -307,8 +350,14 @@ static void TestVoiceEnhance()
         for (auto& v : x) v = g(rng);
         const std::vector<float> silence(480, 0.0f);
         for (size_t p = 0; p < x.size(); p += 480) e->Process(silence.data(), &x[p], &y[p]);   // silence = gains 1
+        std::vector<float> hp(x.size());   // RNNoise's own high-pass (its rnn_biquad)
+        const float ha[2] = {-1.99599f, 0.99600f}, hb[2] = {-2, 1};
+        float mem[2] = {};
+        for (size_t i = 0; i < x.size(); ++i) hp[i] = x[i] * 32768.0f;
+        rnn_biquad(hp.data(), mem, hp.data(), hb, ha, static_cast<int>(hp.size()));
+        for (auto& v : hp) v /= 32768.0f;
         float worst = 0;
-        for (size_t i = 960; i < x.size(); ++i) worst = std::max(worst, std::fabs(y[i] - x[i - 480]));
+        for (size_t i = 960; i < x.size(); ++i) worst = std::max(worst, std::fabs(y[i] - hp[i - 480]));
         EXPECT(worst < 1e-6f, "with gains of 1 the output differs from the delayed input by %g", worst);
         // How far it turns down: no limit, so far more than the 40 dB it once stopped at in a pause.
         // The detector hears "noise" or "voice", the sound it works on is always the same noise.
@@ -2001,6 +2050,7 @@ int main()
 
     TestSmoothNs();
     TestNoiseSwitch();
+    TestSplitRnnoise();
     TestVoiceEnhance();
     TestSlideBeyondMicDelay();
     TestCappedFloor();

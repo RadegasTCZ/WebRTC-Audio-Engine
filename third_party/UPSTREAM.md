@@ -40,8 +40,8 @@ Four small files copied from the AEC3-Echo-Canceller plugin (`tools/aec3-build/s
   taken over from the companion Noise-suppression-VST. It is embedded in the DLL.
 - Inference only, SSE2 (every x64 CPU has it), no runtime CPU dispatch. The upstream files are unmodified; not copied:
   the C versions of the models, the SSE4.1 / AVX2 / NEON variants, training code and tools.
-- Local files (not upstream, same licence): `detector.c` (our own: gets RNNoise's gains without letting it process the
-  sound); and from Noise-suppression-VST `src/rnnoise_model_init.c` (`init_rnnoise()`, copied verbatim from the end of
+- Local files (not upstream, same licence): `detector.c` (our own: `rnnoise_process_frame` with
+  two inputs, one to listen to and one to process); and from Noise-suppression-VST `src/rnnoise_model_init.c` (`init_rnnoise()`, copied verbatim from the end of
   upstream's `rnnoise_data.c`), `src/rnnoise_data.h` (upstream's generated header of the `0a8755f8` weights, not in its git), `src/rnn_kiss_fft.c`, `src/rnn_sse2.h`, `src/nnet_sse2.c` and `src/nnet_default_sse2.c`
   (wrappers that compile upstream files with the SSE2 setting or under another object name).
 - Separate from the RNN VAD weights in the table above, which belong to WebRTC's AGC2.
