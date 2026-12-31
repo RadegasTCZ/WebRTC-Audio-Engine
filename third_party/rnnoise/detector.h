@@ -15,7 +15,7 @@ int rnn_detect_size(void);   /* bytes of the state */
    of the state is a state of its own. */
 int rnn_detect_init(void *state, const void *model, int model_size);
 /* in: 480 samples in 16-bit range. gains: 481 values (50 Hz apart). A gain falls at most by the factor
-   `close_factor` per call. Returns the probability of speech. */
+   `close_factor` per call, except when a sound suddenly gets louder: then it may close at once. Returns the probability of speech. */
 float rnn_detect_gains(void *state, const float *in, float *gains, float close_factor);
 /* out: 481 real/imaginary pairs, scaled by 1/960; rnn_detect_ifft is its exact inverse. */
 void rnn_detect_fft(float *out, const float *in);

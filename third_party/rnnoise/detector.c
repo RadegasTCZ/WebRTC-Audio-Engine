@@ -54,13 +54,17 @@ float rnn_detect_gains(void *state, const float *in, float *gains, float close_f
   rnn_biquad(x, st->mem_hp_x, in, b_hp, a_hp, FRAME_SIZE);
   if (rnn_compute_frame_features(st, X, P, Ex, Ep, Exp, features, x)) {   /* silence */
     for (i = 0; i < FREQ_SIZE; i++) gains[i] = 1.f;
+    RNN_COPY(st->delayed_Ex, Ex, NB_BANDS);
     return 0;
   }
   compute_rnn(&st->model, &st->rnn, g, &vad, features, st->arch);
   for (i = 0; i < NB_BANDS; i++) {
     g[i] = MAX16(g[i], close_factor * st->lastg[i]);
-    st->lastg[i] = g[i];
+    /* As upstream: when the energy rises, the slow closing starts from a lower gain. Otherwise a band that is open
+       for the voice lets a sudden sound (a key press) through while it slides shut. */
+    st->lastg[i] = MIN16(1.f, g[i] * (st->delayed_Ex[i] + 1e-3) / (Ex[i] + 1e-3));
   }
+  RNN_COPY(st->delayed_Ex, Ex, NB_BANDS);
   interp_band_gain(gains, g);
   /* Upstream fills the bins below 20 kHz only (its memset counts bytes, not floats): no gain above. */
   for (i = eband20ms[NB_BANDS + 1]; i < FREQ_SIZE; i++) gains[i] = 0;

@@ -348,6 +348,23 @@ static void TestVoiceEnhance()
         }
         std::printf("    voice back after a pause: at most %.1f dB down from 120 ms on\n", worstCut);
         EXPECT(worstCut < talk + 6.0, "still %.1f dB down 120 ms after the voice came back", worstCut);
+        // Key presses while someone talks: the bands are open for the voice, so they must close at once when a sudden
+        // sound comes in (upstream's energy compensation), not slide down over the whole click (11 dB without that).
+        {
+            std::vector<float> keys(480 * 400), mix(keys.size()), z(keys.size());
+            std::mt19937 rk(9);
+            std::normal_distribution<float> gk(0.0f, 0.25f);
+            for (size_t p = 48000; p + 4800 < keys.size(); p += 7300)
+                for (int i = 0; i < 2400; ++i) keys[p + i] = gk(rk) * std::exp(-i / 400.0f);
+            for (size_t i = 0; i < keys.size(); ++i) mix[i] = voice[i] + keys[i];
+            e->Reset();
+            for (size_t p = 0; p < keys.size(); p += 480) e->Process(&mix[p], &keys[p], &z[p]);
+            double in = 0, out = 0;
+            for (size_t i = 480; i < keys.size(); ++i) { in += keys[i - 480] * keys[i - 480]; out += z[i] * z[i]; }
+            const double keyCut = 10 * std::log10(in / out);
+            std::printf("    key presses during voice turned down %.1f dB\n", keyCut);
+            EXPECT(keyCut > 12.0, "key presses during voice only %.1f dB down", keyCut);
+        }
         // One broken sample must not hold the gains down for good: silence opens them again only in a sane state.
         for (const float value : {NAN, INFINITY, 1e30f})
         {
