@@ -27,7 +27,6 @@ namespace
         return w;
     }
     const std::array<float, kWindow> kSine = SineWindow();
-    const float kFloor = std::pow(10.0f, VoiceEnhancer::kFloorDb / 20.0f);
 
     // The model is a resource of the module this code is linked into (src/RnnoiseModel.rc).
     std::span<const uint8_t> ModelResource() noexcept
@@ -81,6 +80,8 @@ void VoiceEnhancer::Reset() noexcept
     std::memcpy(m_state.get(), m_fresh.get(), m_stateSize);
     m_prev.fill(0.0f);
     m_tail.fill(0.0f);
+    m_limitDb = kTalkDb;
+    m_quiet = 0;
 }
 
 void VoiceEnhancer::Process(const float* detect, const float* in, float* out) noexcept
@@ -90,6 +91,7 @@ void VoiceEnhancer::Process(const float* detect, const float* in, float* out) no
     // Should never happen, but one NaN or absurd sample would stay in the detector's filters and hold its gains
     // down for the rest of the stream: start it afresh and turn nothing down in this block.
     bool sane = true;
+    float voice = 0.0f;
     for (int i = 0; i < kBlock; ++i)
     {
         sane &= std::fabs(detect[i]) < 1e6f;    // false for NaN too
@@ -97,16 +99,26 @@ void VoiceEnhancer::Process(const float* detect, const float* in, float* out) no
     }
     if (sane)
     {
-        rnn_detect_gains(m_state.get(), x.data(), gain.data(), kCloseFactor);
+        voice = rnn_detect_gains(m_state.get(), x.data(), gain.data(), kCloseFactor);
         float sum = 0.0f;
         for (float g : gain) sum += g;
-        sane = std::isfinite(sum);
+        sane = std::isfinite(sum) && std::isfinite(voice);
     }
     if (!sane)
     {
         std::memcpy(m_state.get(), m_fresh.get(), m_stateSize);
         gain.fill(1.0f);
     }
+    if (!sane || voice >= kVoice)
+    {
+        m_quiet = 0;
+        m_limitDb = kTalkDb;
+    }
+    else if (m_quiet < kPauseWait)
+        ++m_quiet;
+    else
+        m_limitDb = std::min(kPauseDb, m_limitDb + 1.0f);
+    const float floor = std::pow(10.0f, -m_limitDb / 20.0f);
 
     std::array<float, kWindow> w;
     for (int i = 0; i < kBlock; ++i)
@@ -119,7 +131,7 @@ void VoiceEnhancer::Process(const float* detect, const float* in, float* out) no
     rnn_detect_fft(spec.data(), w.data());
     for (int k = 0; k < kBins; ++k)
     {
-        const float g = std::clamp(gain[k], kFloor, 1.0f);
+        const float g = std::clamp(gain[k], floor, 1.0f);
         spec[2 * k] *= g;
         spec[2 * k + 1] *= g;
     }

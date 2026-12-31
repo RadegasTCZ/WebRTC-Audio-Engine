@@ -270,7 +270,7 @@ static void TestVoiceEnhance()
     Settings ns21 = off;
     ns21.nsEnabled = 1; ns21.nsLevel = 3; ns21.nsSmooth = 1;
 
-    // The layer alone: a pure delay of 480 for sound it calls speech or silence, never below -21 dB, no NaN.
+    // The layer alone: a pure delay of 480 for sound it calls speech or silence, the limits, no NaN.
     {
         auto e = VoiceEnhancer::Create();
         EXPECT(e != nullptr, "the model did not load");
@@ -284,13 +284,45 @@ static void TestVoiceEnhance()
         float worst = 0;
         for (size_t i = 960; i < x.size(); ++i) worst = std::max(worst, std::fabs(y[i] - x[i - 480]));
         EXPECT(worst < 1e-6f, "with gains of 1 the output differs from the delayed input by %g", worst);
+        // How far it turns down: 21 dB at most while someone talks and shortly after, 40 dB in a longer pause.
+        // The detector hears "noise" or "voice", the sound it works on is always the same noise.
+        std::vector<float> voice(x.size());
+        for (size_t i = 0; i < voice.size(); ++i)
+            for (int h = 1; h <= 20; ++h)
+                voice[i] += static_cast<float>(0.05 / h * (0.6 + 0.4 * std::sin(2 * 3.14159265 * 3.0 * i / 48000.0)) *
+                                               std::sin(2 * 3.14159265 * 150.0 * h * i / 48000.0));
+        const auto feed = [&](const std::vector<float>& detect, int blocks) {
+            for (int b = 0; b < blocks; ++b) e->Process(&detect[b * 480], &x[b * 480], &y[b * 480]);
+        };
+        const auto cut = [&](int b0, int b1) {
+            double in = 0, out = 0;
+            for (int i = b0 * 480; i < b1 * 480; ++i) { in += x[i - 480] * x[i - 480]; out += y[i] * y[i]; }
+            return 10 * std::log10(in / out);
+        };
         e->Reset();
-        double in = 0, out = 0;
-        for (size_t p = 0; p < x.size(); p += 480) e->Process(&x[p], &x[p], &y[p]);
-        for (size_t i = x.size() / 2; i < x.size(); ++i) { in += x[i] * x[i]; out += y[i] * y[i]; }
-        const double cut = 10 * std::log10(in / out);
-        std::printf("    steady noise turned down %.1f dB (limit 21)\n", cut);
-        EXPECT(cut > 20.0 && cut < 21.1, "cut %.1f dB", cut);
+        feed(x, 400);
+        const double early = cut(15, 20), pause = cut(200, 400);
+        feed(voice, 100);
+        const double talk = cut(50, 100);
+        feed(x, 400);
+        const double after = cut(15, 20), later = cut(200, 400);
+        std::printf("    steady noise turned down %.1f dB at first, %.1f in a pause; %.1f during voice, %.1f just after it, %.1f in the next pause\n",
+                    early, pause, talk, after, later);
+        EXPECT(early < 21.1 && after < 21.1, "more than 21 dB without a pause: %.1f, %.1f dB", early, after);
+        EXPECT(after > 19.0, "only %.1f dB after voice", after);
+        // Straight after a start RNNoise is less sure about this endless artificial noise: it wants about 30 dB, and
+        // its voice probability passes 0.5 now and then, which rightly brings the 21 dB back. After voice it is sure.
+        EXPECT(pause > 22.0 && pause < 40.1, "first pause %.1f dB", pause);
+        EXPECT(later > 39.0 && later < 40.1, "pause after voice %.1f dB", later);
+        EXPECT(talk < 21.1, "during voice %.1f dB", talk);
+        // New voice after a pause: the deeper limit is gone as soon as the voice is noticed.
+        double worstCut = 0;
+        for (int block = 0; block < 100; ++block)
+        {
+            e->Process(&voice[block * 480], &x[block * 480], &y[block * 480]);
+            if (block >= 12) worstCut = std::max(worstCut, cut(block, block + 1));
+        }
+        EXPECT(worstCut < 21.5, "still %.1f dB down 120 ms after the voice came back", worstCut);
         // One broken sample must not hold the gains down for good: silence opens them again only in a sane state.
         for (const float value : {NAN, INFINITY, 1e30f})
         {
