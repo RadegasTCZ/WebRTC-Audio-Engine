@@ -15,7 +15,7 @@ used to apply it.
 
 **Voice Enhance** (off by default) is a stronger alternative to noise suppression, which it replaces while it is on.
 It smooths the 21 dB noise suppression across frequency to avoid warbling, and lets the RNNoise neural network
-find the voice: whatever it does not take for voice is turned down by up to another 21 dB, and up to 40 dB (keyboard clicks, for example) in pauses. In loud noise some voice
+find the voice: whatever it does not take for voice is removed completely, with no limit (keyboard clicks, for example). In loud noise some voice
 can be lost with it, and it does not remove other people's voices. A very quiet noise (-90 dBFS) shaped like the room's keeps the pauses from becoming digital
 silence; a muted microphone stays silent. The separate **Smooth** switch (also off by default) applies only the
 smoothing to normal noise suppression.

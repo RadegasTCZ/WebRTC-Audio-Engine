@@ -284,7 +284,7 @@ static void TestVoiceEnhance()
         float worst = 0;
         for (size_t i = 960; i < x.size(); ++i) worst = std::max(worst, std::fabs(y[i] - x[i - 480]));
         EXPECT(worst < 1e-6f, "with gains of 1 the output differs from the delayed input by %g", worst);
-        // How far it turns down: 21 dB at most while someone talks and shortly after, 40 dB in a longer pause.
+        // How far it turns down: no limit, so far more than the 40 dB it once stopped at in a pause.
         // The detector hears "noise" or "voice", the sound it works on is always the same noise.
         std::vector<float> voice(x.size());
         for (size_t i = 0; i < voice.size(); ++i)
@@ -308,21 +308,20 @@ static void TestVoiceEnhance()
         const double after = cut(15, 20), later = cut(200, 400);
         std::printf("    steady noise turned down %.1f dB at first, %.1f in a pause; %.1f during voice, %.1f just after it, %.1f in the next pause\n",
                     early, pause, talk, after, later);
-        EXPECT(early < 21.1 && after < 21.1, "more than 21 dB without a pause: %.1f, %.1f dB", early, after);
         EXPECT(after > 19.0, "only %.1f dB after voice", after);
-        // Straight after a start RNNoise is less sure about this endless artificial noise: it wants about 30 dB, and
-        // its voice probability passes 0.5 now and then, which rightly brings the 21 dB back. After voice it is sure.
-        EXPECT(pause > 22.0 && pause < 40.1, "first pause %.1f dB", pause);
-        EXPECT(later > 39.0 && later < 40.1, "pause after voice %.1f dB", later);
-        EXPECT(talk < 21.1, "during voice %.1f dB", talk);
-        // New voice after a pause: the deeper limit is gone as soon as the voice is noticed.
+        // Straight after a start RNNoise is less sure about this endless artificial noise: it wants about 30 dB.
+        // After voice it is sure.
+        EXPECT(pause > 22.0, "first pause %.1f dB", pause);
+        EXPECT(later > 45.0, "pause after voice %.1f dB", later);
+        // New voice after a pause: the gains open as soon as the voice is noticed.
         double worstCut = 0;
         for (int block = 0; block < 100; ++block)
         {
             e->Process(&voice[block * 480], &x[block * 480], &y[block * 480]);
             if (block >= 12) worstCut = std::max(worstCut, cut(block, block + 1));
         }
-        EXPECT(worstCut < 21.5, "still %.1f dB down 120 ms after the voice came back", worstCut);
+        std::printf("    voice back after a pause: at most %.1f dB down from 120 ms on\n", worstCut);
+        EXPECT(worstCut < talk + 6.0, "still %.1f dB down 120 ms after the voice came back", worstCut);
         // One broken sample must not hold the gains down for good: silence opens them again only in a sane state.
         for (const float value : {NAN, INFINITY, 1e30f})
         {
