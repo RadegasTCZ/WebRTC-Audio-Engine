@@ -12,27 +12,32 @@
 #include "ReferenceRing.h"
 #include "ReferenceSync.h"
 #include "Settings.h"
+#include "VoiceEnhancer.h"
 
-namespace webrtc { class AudioBuffer; class EchoControl; class NoiseSuppressor; }
+namespace webrtc { class AudioBuffer; class EchoControl; class SmoothNs; }
 
 // Real-time voice processing core, independent of COM/APO plumbing (unit-testable).
 //
 // 48 kHz, 10 ms blocks, voice path in MONO (like the AEC3 plugin), WebRTC APM order:
 //   input (N ch) -> input gain -> downmix -> cleanup filters (rumble high-pass, hiss low-pass) -> band split ->
 //   [NS analyse (pre-AEC)] -> AEC3 (echo reference from the render loopback) -> NS process ->
-//   band merge -> AGC2 -> limiter -> every channel
+//   band merge -> [Voice Enhance gains] -> AGC2 -> limiter -> [comfort noise] -> every channel
 // - Every stage always runs; switching a stage on/off crossfades (one block) against a latency-matched
 //   dry path, so toggling never clicks and the overall delay never changes. "AEC off" feeds AEC3 a
 //   silent reference (it stops removing echo, the delay stays the same).
 // - Without a reference (non-Communications streams) AEC3 is skipped and replaced by its exact delay.
 // - All four NS levels run in parallel: a level change is an instant crossfade (no re-adaptation).
+// - Voice Enhance: NS is held at "on, 21 dB, smoothed" (whatever the NS settings say), and RNNoise, listening to
+//   the signal before NS, turns the NS output down further (VoiceEnhancer.h). That layer's delay is always in
+//   the path. Its model is loaded only when needed: in Prepare, or on the settings watcher thread; until it is
+//   there and has listened for half a second, the smoothed NS alone is heard.
 // - AGC2 / AEC3 parameter changes rebuild those stages on the settings watcher thread (they allocate);
 //   the real-time thread swaps them in at a block boundary.
 // - Other sample rates are resampled to 48 kHz and back (SpeexDSP) with constant latency.
 // - Automatic echo timing (streams with a reference): if the echo reaches the mic too early for AEC3,
 //   every input channel is delayed (0..25 ms, crossfaded) in front of the whole chain. EchoTimingTick()
 //   measures and decides on a non-RT thread; see EchoTiming.h.
-// - FIXED LATENCY of 50 ms (design choice): chain (25 ms) + mic delay + output padding always add
+// - FIXED LATENCY of 60 ms (design choice): chain (35 ms) + mic delay + output padding always add
 //   up to kTotalLatency. A mic delay change moves the padding exactly when the shifted audio reaches the end
 //   of the chain, so the output timing never moves and the reported latency is always true.
 // - The echo reference is read through ReferenceSync (rate-locked to the microphone).
@@ -50,9 +55,10 @@ public:
     static constexpr int kSplitLatency = 46;        // three-band analysis + synthesis
     static constexpr int kAecLatency = 384;         // AEC3 block framing, measured by ProcessorTests [11]
     static constexpr int kNsLatency = 288;          // NS overlap, 96 samples per band * 3
-    static constexpr int kAlgorithmLatency = kSplitLatency + kAecLatency + kNsLatency;   // 718
-    static constexpr int kChainLatency = kBlock + kAlgorithmLatency;   // 1198 (25 ms)
-    static constexpr int kTotalLatency = 2400;                         // fixed budget: 50 ms
+    static constexpr int kEnhanceLatency = VoiceEnhancer::kLatency;   // 480, Voice Enhance on or off
+    static constexpr int kAlgorithmLatency = kSplitLatency + kAecLatency + kNsLatency + kEnhanceLatency;   // 1198
+    static constexpr int kChainLatency = kBlock + kAlgorithmLatency;   // 1678 (35 ms)
+    static constexpr int kTotalLatency = 2880;                         // fixed budget: 60 ms
     static constexpr int kPadLatency = kTotalLatency - kChainLatency;  // padding when the mic delay is 0
     static constexpr int kMinRate = 8000;
     static constexpr int kMaxRate = 192000;
@@ -147,7 +153,8 @@ public:
     static constexpr float kMutedDb = -1.0e30f;
     void Process(const float* in, float* out, int frames, const Settings& s, float inputGainDb = 0.0f) noexcept;
 
-    // Non-RT: rebuild AGC2 / AEC3 if their parameters differ from `s` (settings watcher hook).
+    // Non-RT: rebuild AGC2 / AEC3 if their parameters differ from `s`, load Voice Enhance's model when `s` asks
+    // for it the first time (settings watcher hook).
     void RequestStageParams(const Settings& s);
     static void OnSettingsChanged(const Settings& s);  // walks all live processors
 
@@ -255,7 +262,7 @@ private:
     int m_hpfLevel = 1, m_hpfNext = -1, m_lpfLevel = 0, m_lpfNext = -1;
     std::unique_ptr<webrtc::AudioBuffer> m_cap, m_render;
     std::array<std::unique_ptr<webrtc::AudioBuffer>, kNsLevels> m_nsBuf;
-    std::array<std::unique_ptr<webrtc::NoiseSuppressor>, kNsLevels> m_ns;
+    std::array<std::unique_ptr<webrtc::SmoothNs>, kNsLevels> m_ns;
     std::array<VarDelay, kBands> m_aecStandIn;   // replaces AEC3's delay when there is no reference
     VarDelay m_nsDry;                            // post-AEC signal delayed by the NS latency
     std::array<float, kBlock> m_mono{}, m_s1{}, m_ref{}, m_postAec{}, m_d1{}, m_nsOut{}, m_nsAlt{}, m_voice{}, m_tmp{};
@@ -267,6 +274,19 @@ private:
     uint32_t m_aecRoomRequested = 0;
     ReferenceRing* m_refRing = nullptr;
     std::atomic<uint64_t> m_refUnderruns{0};     // RT writes, other threads read (logs)
+
+    // Voice Enhance.
+    static constexpr int kEnhanceWarmup = 50;     // blocks RNNoise listens before its gains are heard
+    std::unique_ptr<VoiceEnhancer> m_enh;         // null until the model is loaded
+    Handoff<VoiceEnhancer> m_enhHandoff;
+    bool m_enhRequested = false;                  // non-RT: loaded for this stream (or handed over)
+    bool m_enhRunning = false;
+    int m_enhWarm = 0;                            // blocks left to listen
+    Ramp m_enhMix, m_noiseMix;
+    VarDelay m_enhDry;                            // the NS output, delayed as the enhancer delays it
+    ComfortNoise m_noise;
+    std::array<float, kBlock> m_d2{};
+    std::array<bool, 4> m_live{};                 // the last blocks had any sound at all ([0] = this one)
 
     std::unique_ptr<AgcStage> m_agc;
     Handoff<AgcStage> m_agcHandoff;

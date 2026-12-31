@@ -10,3 +10,4 @@
 *.msi binary
 *.cat binary
 *.cer binary
+*.bin binary

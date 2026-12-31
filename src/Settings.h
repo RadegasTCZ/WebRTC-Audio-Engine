@@ -20,6 +20,9 @@ struct Settings
     uint32_t lpfLevel = 0;      // 0 = gentle [default], 1 = normal, 2 = strong
     uint32_t nsEnabled = 1;     // WebRTC noise suppression
     uint32_t nsLevel = 1;       // 0 = 6 dB, 1 = 12 dB, 2 = 18 dB, 3 = 21 dB
+    uint32_t nsSmooth = 0;      // 1 = noise suppression evens out its gains across neighbouring frequencies (less warbling)
+    uint32_t voiceEnhance = 0;  // 1 = Voice Enhance: replaces noise suppression (nsEnabled, nsLevel and nsSmooth keep
+                                // their values, but are not used) by 21 dB smoothed suppression + RNNoise's voice detection
     uint32_t gainMode = 0;      // mic volume slider in software (effect pack only):
                                 // 0 = auto (not for USB/Bluetooth, whose volume is in hardware), 1 = always, 2 = never
                                 // While AGC2 is on, the slider gain is not applied (AGC sets the level).

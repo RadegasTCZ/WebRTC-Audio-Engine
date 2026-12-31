@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 RadegasTCZ
+// RNNoise's light model (third_party/rnnoise/models), read by src/VoiceEnhancer.cpp. 10 = RCDATA.
+RNNOISE_LIGHT 10 "rnnoise_light.bin"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RadegasTCZ
 // Tray icon + a home-brew flyout: pick a microphone, then quick switches for echo cancellation, noise
-// suppression, automatic gain and cleanup, each with an activity dot; pointing at a row's dot or name
+// suppression, Voice Enhance, automatic gain and cleanup, each with an activity dot; pointing at a row's dot or name
 // (or tabbing to it) shows a small bubble with its live status from the audio effect's telemetry. Drawn with the shared kit (Ui.h); follows the light/dark theme.
 //
 // Dots: lit = working, amber = holding/waiting, filled grey = switched off, hollow ring = this
@@ -338,9 +338,9 @@ namespace
 
     // ---------------------------------------------------------------- layout + drawing
 
-    enum Row { ROW_AEC, ROW_NS, ROW_AGC, ROW_CLEANUP, ROW_COUNT };
-    const wchar_t* kRowNames[ROW_COUNT] = {L"Echo cancellation", L"Noise suppression", L"Automatic gain", L"Cleanup filters"};
-    // Keyboard focus: the microphone field, the four switches, the "More settings" link.
+    enum Row { ROW_AEC, ROW_NS, ROW_VE, ROW_AGC, ROW_CLEANUP, ROW_COUNT };
+    const wchar_t* kRowNames[ROW_COUNT] = {L"Echo cancellation", L"Noise suppression", L"Voice Enhance", L"Automatic gain", L"Cleanup filters"};
+    // Keyboard focus: the microphone field, the row switches, the "More settings" link.
     enum Focus { F_MIC = -1, F_LINK = ROW_COUNT };
     int g_focus = F_MIC;
     bool g_cues = false;
@@ -365,10 +365,14 @@ namespace
         {
         case ROW_AEC: return s.aecEnabled;
         case ROW_NS: return s.nsEnabled;
+        case ROW_VE: return s.voiceEnhance;
         case ROW_AGC: return s.agcEnabled;
         default: return s.hpfEnabled || s.lpfEnabled;
         }
     }
+
+    // Voice Enhance replaces noise suppression: that row keeps its switch position, but cannot be used meanwhile.
+    bool RowUsable(const Settings& s, int row) { return row != ROW_NS || !s.voiceEnhance; }
 
     // The dot and the status line under a row's name.
     ui::Dot RowState(const Settings& s, int row, std::wstring& detail)
@@ -379,6 +383,7 @@ namespace
             detail = kBypassText;
             return BlinkShown() ? ui::Dot::Alert : ui::Dot::None;
         }
+        if (!RowUsable(s, row)) { detail = L"Replaced by Voice Enhance"; return ui::Dot::Off; }
         if (!RowOn(s, row)) { detail = L"Off"; return ui::Dot::Off; }
         if (!g_recording)
         {
@@ -418,6 +423,7 @@ namespace
             detail = buf;
             return ui::Dot::Lit;
         case ROW_NS:
+        case ROW_VE:   // learns the noise the same way
             if (g_speech) { detail = L"Holding the noise profile (speech)"; return ui::Dot::Hold; }
             detail = L"Learning the background noise";
             return ui::Dot::Lit;
@@ -525,8 +531,8 @@ namespace
             ui::DrawDot(dc, {r.left + S(10), (r.top + r.bottom) / 2}, dot, t, dpi);
             const RECT sw = ui::SwitchRect({r.left, r.top, r.right - S(6), r.bottom}, dpi);
             SelectObject(dc, body);
-            ui::Text(dc, kRowNames[row], {r.left + S(26), r.top, sw.left - S(8), r.bottom}, t.text);
-            ui::DrawSwitch(dc, sw, RowOn(s, row), true, t, dpi);
+            ui::Text(dc, kRowNames[row], {r.left + S(26), r.top, sw.left - S(8), r.bottom}, RowUsable(s, row) ? t.text : t.disabled);
+            ui::DrawSwitch(dc, sw, RowOn(s, row), RowUsable(s, row), t, dpi);
             if (g_cues && g_focus == row) ui::DrawFocus(dc, sw, (sw.bottom - sw.top) / 2, t, dpi);
         }
 
@@ -570,10 +576,12 @@ namespace
     void Toggle(int row)
     {
         Settings s = Settings::ReadFromRegistry(Scope());
+        if (!RowUsable(s, row)) return;   // also reached from the keyboard: the row stays focusable for its bubble
         switch (row)
         {
         case ROW_AEC: s.aecEnabled = !s.aecEnabled; break;
         case ROW_NS: s.nsEnabled = !s.nsEnabled; break;
+        case ROW_VE: s.voiceEnhance = !s.voiceEnhance; break;
         case ROW_AGC: s.agcEnabled = !s.agcEnabled; break;
         case ROW_CLEANUP:
         {
@@ -688,7 +696,7 @@ namespace
         else if (cmd == CMD_EXIT) app::ExitApp();
     }
 
-    // Which control is at p: F_MIC, a row, F_LINK, or -2.
+    // Which control is at p: F_MIC, a usable row, F_LINK, or -2.
     int HitTest(POINT p)
     {
         RECT mic = MicRect();
@@ -696,7 +704,7 @@ namespace
         for (int row = 0; row < ROW_COUNT; ++row)
         {
             RECT r = RowRect(row);
-            if (PtInRect(&r, p)) return row;
+            if (PtInRect(&r, p)) return RowUsable(g_settings, row) ? row : -2;
         }
         RECT link = LinkRect();
         return PtInRect(&link, p) ? F_LINK : -2;

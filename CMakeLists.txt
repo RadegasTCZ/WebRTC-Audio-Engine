@@ -22,6 +22,28 @@ target_compile_definitions(settings_core PUBLIC UNICODE _UNICODE NOMINMAX)
 target_compile_options(settings_core PRIVATE /W4 /guard:cf)
 target_link_libraries(settings_core PUBLIC advapi32 ole32)
 
+# --- RNNoise (speech detector of Voice Enhance): plain C, SSE2 only, no CPU dispatch, weights from a file
+add_library(rnnoise STATIC
+  third_party/rnnoise/detector.c
+  third_party/rnnoise/detector.h
+  third_party/rnnoise/src/rnn.c
+  third_party/rnnoise/src/pitch.c
+  third_party/rnnoise/src/celt_lpc.c
+  third_party/rnnoise/src/rnnoise_tables.c
+  third_party/rnnoise/src/parse_lpcnet_weights.c
+  third_party/rnnoise/src/rnn_kiss_fft.c
+  third_party/rnnoise/src/nnet_sse2.c
+  third_party/rnnoise/src/nnet_default_sse2.c
+  third_party/rnnoise/src/rnnoise_model_init.c
+)
+target_include_directories(rnnoise PUBLIC third_party/rnnoise PRIVATE third_party/rnnoise/include third_party/rnnoise/src)
+target_compile_definitions(rnnoise PRIVATE USE_WEIGHTS_FILE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+target_compile_options(rnnoise PRIVATE /W0 /guard:cf)
+# The model is a resource of the program that uses it: add this file to the target's sources.
+set(RNNOISE_MODEL_RC ${CMAKE_CURRENT_SOURCE_DIR}/src/RnnoiseModel.rc)
+set(RNNOISE_MODEL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/rnnoise/models)
+set_source_files_properties(${RNNOISE_MODEL_RC} PROPERTIES OBJECT_DEPENDS ${RNNOISE_MODEL_DIR}/rnnoise_light.bin)
+
 # --- Our processing core
 add_library(voice_core STATIC
   third_party/speexdsp/resample.c
@@ -36,12 +58,16 @@ add_library(voice_core STATIC
   src/EchoTiming.h
   src/ReferenceSync.cpp
   src/ReferenceSync.h
+  src/SmoothNs.cpp
+  src/SmoothNs.h
+  src/VoiceEnhancer.cpp
+  src/VoiceEnhancer.h
 )
 target_include_directories(voice_core PUBLIC third_party/speexdsp)
 set_source_files_properties(third_party/speexdsp/resample.c PROPERTIES COMPILE_OPTIONS "/W0")
 target_compile_definitions(voice_core PUBLIC NOMINMAX _USE_MATH_DEFINES)
 target_compile_options(voice_core PRIVATE /W3 /guard:cf)
-target_link_libraries(voice_core PUBLIC webrtc_apm settings_core)
+target_link_libraries(voice_core PUBLIC webrtc_apm settings_core PRIVATE rnnoise)
 
 # --- Settings app (a normal desktop app: it DOES get a manifest, unlike the APO DLL)
 # App icon: drawn at build time by MakeIcon from app/Glyph.h (the same drawing as the tray icon).
@@ -79,8 +105,9 @@ add_library(WebrtcVoiceApo SHARED
   src/Guids.h
   src/WebrtcVoiceApo.def
   src/WebrtcVoiceApo.rc
+  ${RNNOISE_MODEL_RC}
 )
-target_include_directories(WebrtcVoiceApo PRIVATE ${APP_ICON_DIR})   # version.h for the version resource
+target_include_directories(WebrtcVoiceApo PRIVATE ${APP_ICON_DIR} ${RNNOISE_MODEL_DIR})   # version.h for the version resource
 target_link_libraries(WebrtcVoiceApo PRIVATE voice_core)
 
 target_compile_definitions(WebrtcVoiceApo PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -110,8 +137,10 @@ target_link_libraries(ApoHarness PRIVATE audiomediatypecrt ole32 uuid)
 add_dependencies(ApoHarness WebrtcVoiceApo)
 
 # Offline tests of the processing core.
-add_executable(ProcessorTests tests/ProcessorTests.cpp)
+add_executable(ProcessorTests tests/ProcessorTests.cpp ${RNNOISE_MODEL_RC})
+target_include_directories(ProcessorTests PRIVATE ${RNNOISE_MODEL_DIR})
 target_link_libraries(ProcessorTests PRIVATE voice_core)
+target_link_options(ProcessorTests PRIVATE /STACK:8388608)   # main() holds many whole processors
 
 # Offline tests of the settings app's pure logic (accent contrast guard, microphone status). No window, no audio.
 add_executable(AppTests tests/AppTests.cpp app/Theme.cpp app/Theme.h app/MicStatus.cpp app/MicStatus.h)

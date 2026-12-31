@@ -5,12 +5,20 @@ Author and maintainer: Radek Boruta ([RadegasTCZ](https://github.com/RadegasTCZ)
 A Windows 11 microphone **effect pack** (a Voice Clarity-style effect), built on upstream WebRTC audio processing.
 Once installed, choose **WebRTC Audio Engine** under Settings > System > Sound > (microphone) > Audio enhancements.
 
-Processing chain (48 kHz internally, other rates are resampled; the effect adds a fixed 50 ms of latency, a few ms
+Processing chain (48 kHz internally, other rates are resampled; the effect adds a fixed 60 ms of latency, a few ms
 more on a microphone that is resampled):
 cleanup filters (rumble high-pass 60/80/120 Hz, hiss low-pass 10/9/8 kHz, gentle/normal/strong) -> **AEC3** echo cancellation (with the speakers'
-loopback as reference, automatic echo timing and clock-rate tracking) -> **noise suppression** (6/12/18/21 dB)
+loopback as reference, automatic echo timing and clock-rate tracking) -> **noise suppression** (6/12/18/21 dB,
+optionally smoothed) or **Voice Enhance** in its place
 -> **AGC2** automatic gain -> -1 dBFS limiter. The mic volume slider is applied in software where the OEM chain
 used to apply it.
+
+**Voice Enhance** (off by default) is a stronger alternative to noise suppression, which it replaces while it is on.
+It smooths the 21 dB noise suppression across frequency to avoid warbling, and lets the RNNoise neural network
+find the voice: whatever it does not take for voice is turned down by up to another 21 dB. In loud noise some voice
+can be lost with it, and it does not remove other people's voices. A very quiet noise (-90 dBFS) shaped like the room's keeps the pauses from becoming digital
+silence; a muted microphone stays silent. The separate **Smooth** switch (also off by default) applies only the
+smoothing to normal noise suppression.
 
 It covers DEFAULT, COMMUNICATIONS and SPEECH capture streams. Because the echo reference is everything the PC
 plays, it also removes game or music audio that leaks into a headset mic, which an app's own echo cancellation
@@ -90,7 +98,7 @@ administrator can switch on a short diagnostic audio recording (`DiagDumpSeconds
 - `scripts/` build, install and settings scripts
 - `tests/` offline tests (`ProcessorTests`, `AppTests`: the settings app's colour and status logic, `ApoHarness`), live checks (`CaptureTest`: mic; `PathProbe`: speaker path
   vs echo reference; `ClockProbe`: real device clock rates) and `AecDumpXcorr` (echo timing in a diagnostic recording)
-- `third_party/` SpeexDSP resampler and WebRTC build stubs; see `third_party/UPSTREAM.md`
+- `third_party/` RNNoise, the SpeexDSP resampler and WebRTC build stubs; see `third_party/UPSTREAM.md`
 
 Build output, upstream sources and logs live **next to** the clone, not inside it: `..\build`, `..\upstream`,
 `..\logs`. Clone into a folder of its own (e.g. `C:\src\webrtc-audio-engine\webrtc_driver`).

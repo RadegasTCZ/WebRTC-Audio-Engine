@@ -11,6 +11,8 @@
   .\Set-VoiceSettings.ps1 -RumbleLevel strong      # gentle 60 Hz 12 dB/oct | normal 80 Hz 12 dB/oct | strong 120 Hz 18 dB/oct
   .\Set-VoiceSettings.ps1 -HissLevel normal        # gentle 10 kHz 6 dB/oct | normal 9 kHz 12 dB/oct | strong 8 kHz 18 dB/oct
   .\Set-VoiceSettings.ps1 -Ns on -NsLevel 18       # 6, 12, 18 or 21 dB
+  .\Set-VoiceSettings.ps1 -NsSmooth on             # noise suppression with less warbling in the remaining noise
+  .\Set-VoiceSettings.ps1 -VoiceEnhance on         # stronger; replaces noise suppression while it is on
   .\Set-VoiceSettings.ps1 -AgcPreset normal        # gentle | normal | strong (also switches AGC on)
   .\Set-VoiceSettings.ps1 -Agc off
   .\Set-VoiceSettings.ps1 -AgcMaxGain 40 -AgcHeadroom 4 -AgcSpeed 8 -AgcNoiseCeiling -55
@@ -24,6 +26,8 @@ param(
     [ValidateSet('gentle', 'normal', 'strong')][string]$HissLevel,
     [ValidateSet('on', 'off')][string]$Ns,
     [ValidateSet(6, 12, 18, 21)][int]$NsLevel,
+    [ValidateSet('on', 'off')][string]$NsSmooth,
+    [ValidateSet('on', 'off')][string]$VoiceEnhance,
     [ValidateSet('on', 'off')][string]$Agc,
     [ValidateSet('gentle', 'normal', 'strong')][string]$AgcPreset,
     [ValidateRange(0, 20)][int]$AgcHeadroom,
@@ -78,6 +82,8 @@ if ($RumbleLevel) { & $dw 'RumbleLevel' ([array]::IndexOf($levels, $RumbleLevel)
 if ($HissLevel)   { & $dw 'HissLevel' ([array]::IndexOf($levels, $HissLevel)) }
 if ($PSBoundParameters.ContainsKey('Ns'))      { & $dw 'NsEnabled' (& $onOff $Ns) }
 if ($PSBoundParameters.ContainsKey('NsLevel')) { & $dw 'NsLevel' ([array]::IndexOf(@(6, 12, 18, 21), $NsLevel)) }
+if ($PSBoundParameters.ContainsKey('NsSmooth'))     { & $dw 'NsSmooth' (& $onOff $NsSmooth) }
+if ($PSBoundParameters.ContainsKey('VoiceEnhance')) { & $dw 'VoiceEnhance' (& $onOff $VoiceEnhance) }
 if ($AgcPreset) {
     $p = $presets[$AgcPreset]
     & $dw 'AgcHeadroomDb' $p[0]; & $dw 'AgcMaxGainDb' $p[1]; & $dw 'AgcSpeedDbPerSec' $p[2]; & $dw 'AgcNoiseCeilingDbfs' $p[3]
@@ -99,10 +105,11 @@ $st = { param($v) if ($v) { 'on' } else { 'off' } }
 $cur = @((& $get 'AgcHeadroomDb' 5), (& $get 'AgcMaxGainDb' 30), (& $get 'AgcSpeedDbPerSec' 6), (& $get 'AgcNoiseCeilingDbfs' -50))
 $presetName = ($presets.Keys | Where-Object { (Compare-Object $presets[$_] $cur) -eq $null } | Select-Object -First 1) ?? 'custom'
 $cl = & $get 'CleanupFilters' -1; if ($cl -lt 0) { $cl = 2 + (& $get 'HpfEnabled' 1) }   # default: hiss on + rumble
-Write-Host ("Bypass {0} | AEC {13} ({14}, {17} room) | Cleanup {15} (rumble {2}, hiss {16}) | NS {3} @ {4} dB | AGC {5} ({6}: headroom {7}, max {8}, speed {9}, noise {10}) | Limiter {11} | Slider gain {12}" -f `
+Write-Host ("Bypass {0} | AEC {13} ({14}, {17} room) | Cleanup {15} (rumble {2}, hiss {16}) | NS {3} @ {4} dB (smooth {18}) | Voice Enhance {19} | AGC {5} ({6}: headroom {7}, max {8}, speed {9}, noise {10}) | Limiter {11} | Slider gain {12}" -f `
     (& $st (& $get 'Bypass' 0)), '', $levels[(& $get 'RumbleLevel' 1)], (& $st (& $get 'NsEnabled' 1)),
     @(6, 12, 18, 21)[(& $get 'NsLevel' 1)], (& $st (& $get 'AgcEnabled' 0)), $presetName, $cur[0], $cur[1], $cur[2], $cur[3],
     (& $st (& $get 'LimiterEnabled' 1)), @('auto', 'always', 'never')[(& $get 'GainMode' 0)],
     (& $st (& $get 'AecEnabled' 1)), @('gentle', 'normal', 'strong')[(& $get 'AecStrength' 1)],
-    @('off', 'rumble', 'hiss', 'both')[$cl], $levels[(& $get 'HissLevel' 0)], @('small', 'medium', 'large')[(& $get 'AecRoom' 0)])
+    @('off', 'rumble', 'hiss', 'both')[$cl], $levels[(& $get 'HissLevel' 0)], @('small', 'medium', 'large')[(& $get 'AecRoom' 0)],
+    (& $st (& $get 'NsSmooth' 0)), (& $st (& $get 'VoiceEnhance' 0)))
 $k.Close()

@@ -366,15 +366,16 @@ namespace
     constexpr std::array<AgcPreset, 3> kAgcPresets{{{8, 20, 3, -60}, {5, 30, 6, -50}, {3, 50, 10, -45}}};
 
     // Controls, in keyboard (Tab) order.
-    enum W { W_DEVICE, W_CUSTOM, W_AEC, W_AEC_LVL, W_AEC_ROOM, W_NS, W_NS_LVL, W_AGC, W_AGC_LVL, W_RUMBLE, W_RUMBLE_LVL, W_HISS, W_HISS_LVL,
-             W_LIMITER, W_GAIN, W_LINK, W_RESET, W_COUNT };
+    enum W { W_DEVICE, W_CUSTOM, W_AEC, W_AEC_LVL, W_AEC_ROOM, W_NS, W_NS_LVL, W_NS_SMOOTH, W_VE, W_AGC, W_AGC_LVL,
+             W_RUMBLE, W_RUMBLE_LVL, W_HISS, W_HISS_LVL, W_LIMITER, W_GAIN, W_LINK, W_RESET, W_COUNT };
 
-    // Rows of the processing card ("Room size" belongs to echo cancellation and sits right under it).
-    enum Row { R_AEC, R_ROOM, R_NS, R_AGC, R_RUMBLE, R_HISS, R_LIMITER, R_COUNT };
+    // Rows of the processing card ("Room size" belongs to echo cancellation, "Smooth" to noise suppression: each
+    // sits right under it).
+    enum Row { R_AEC, R_ROOM, R_NS, R_SMOOTH, R_VE, R_AGC, R_RUMBLE, R_HISS, R_LIMITER, R_COUNT };
 
     // Layout in DIPs (96 dpi), client area kW x kH.
     constexpr int kW = 440, kH = 644, kPad = 16;
-    constexpr int kCardL = 12, kCardR = kW - 12, kRowL = 26, kRowR = kW - 26, kRowH = 44;
+    constexpr int kCardL = 12, kCardR = kW - 12, kRowL = 26, kRowR = kW - 26, kRowH = 35, kSegInset = 5;
     constexpr int kCardA = 104, kCardB = kCardA + R_COUNT * kRowH + 12 + 12;  // processing card, slider card
     constexpr int kSegL = 192, kSegR = 360;                              // choice next to a switch
     int RowTop(int row) { return kCardA + 6 + row * kRowH; }             // rows of the processing card
@@ -422,7 +423,7 @@ namespace
 
     // ---- control geometry (pixels) ----
     RECT RowRect(int row) { return Sr(kRowL, RowTop(row), kRowR, RowTop(row) + kRowH); }
-    RECT SegRect(int row, int left = kSegL, int right = kSegR) { return Sr(left, RowTop(row) + 8, right, RowTop(row) + kRowH - 8); }
+    RECT SegRect(int row, int left = kSegL, int right = kSegR) { return Sr(left, RowTop(row) + kSegInset, right, RowTop(row) + kRowH - kSegInset); }
     RECT GainRow() { return Sr(kRowL, kCardB + 6, kRowR, kCardB + 6 + kRowH); }
 
     RECT ControlRect(int w)  // what the focus ring surrounds and the mouse hits
@@ -436,6 +437,8 @@ namespace
         case W_AEC_ROOM: return SegRect(R_ROOM);
         case W_NS: return ui::SwitchRect(RowRect(R_NS), g_dpi);
         case W_NS_LVL: return SegRect(R_NS);
+        case W_NS_SMOOTH: return ui::SwitchRect(RowRect(R_SMOOTH), g_dpi);
+        case W_VE: return ui::SwitchRect(RowRect(R_VE), g_dpi);
         case W_AGC: return ui::SwitchRect(RowRect(R_AGC), g_dpi);
         case W_AGC_LVL: return SegRect(R_AGC);
         case W_RUMBLE: return ui::SwitchRect(RowRect(R_RUMBLE), g_dpi);
@@ -443,7 +446,7 @@ namespace
         case W_HISS: return ui::SwitchRect(RowRect(R_HISS), g_dpi);
         case W_HISS_LVL: return SegRect(R_HISS);
         case W_LIMITER: return ui::SwitchRect(RowRect(R_LIMITER), g_dpi);
-        case W_GAIN: { RECT r = GainRow(); return {S(kSegL), r.top + S(8), r.right, r.bottom - S(8)}; }
+        case W_GAIN: { RECT r = GainRow(); return {S(kSegL), r.top + S(kSegInset), r.right, r.bottom - S(kSegInset)}; }
         case W_LINK: return Sr(kPad, kH - 74, 200, kH - 42);
         case W_RESET: return Sr(kW - kPad - 150, kH - 74, kW - kPad, kH - 42);
         }
@@ -452,13 +455,13 @@ namespace
     // Clicking a row's name also flips its switch.
     bool HitToggleRow(int w, POINT p)
     {
-        const int row = w == W_AEC ? R_AEC : w == W_NS ? R_NS : w == W_AGC ? R_AGC : w == W_RUMBLE ? R_RUMBLE
-                      : w == W_HISS ? R_HISS : w == W_LIMITER ? R_LIMITER : -1;
+        const int row = w == W_AEC ? R_AEC : w == W_NS ? R_NS : w == W_NS_SMOOTH ? R_SMOOTH : w == W_VE ? R_VE
+                      : w == W_AGC ? R_AGC : w == W_RUMBLE ? R_RUMBLE : w == W_HISS ? R_HISS : w == W_LIMITER ? R_LIMITER : -1;
         if (row < 0) return false;
         RECT r = RowRect(row);
-        RECT name{r.left, r.top, w == W_LIMITER ? ControlRect(w).left : S(kSegL - 8), r.bottom};
+        RECT name{r.left, r.top, w == W_LIMITER || w == W_NS_SMOOTH || w == W_VE ? ControlRect(w).left : S(kSegL - 8), r.bottom};
         RECT sw = ControlRect(w);
-        InflateRect(&sw, S(6), S(10));
+        InflateRect(&sw, S(6), S(7));   // stays inside the row
         return PtInRect(&name, p) || PtInRect(&sw, p);
     }
 
@@ -469,11 +472,13 @@ namespace
         {
         case W_DEVICE: case W_LINK: return true;
         case W_CUSTOM: return SelectedGuid() != nullptr;
-        case W_AEC: case W_NS: case W_AGC: case W_RUMBLE: case W_HISS: case W_LIMITER: case W_RESET: return Editable();
+        case W_AEC: case W_VE: case W_AGC: case W_RUMBLE: case W_HISS: case W_LIMITER: case W_RESET: return Editable();
         case W_RUMBLE_LVL: return Editable() && s.hpfEnabled;
         case W_HISS_LVL: return Editable() && s.lpfEnabled;
         case W_AEC_LVL: case W_AEC_ROOM: return Editable() && s.aecEnabled;
-        case W_NS_LVL: return Editable() && s.nsEnabled;
+        // Voice Enhance replaces noise suppression: its row keeps its values, but cannot be used meanwhile.
+        case W_NS: return Editable() && !s.voiceEnhance;
+        case W_NS_LVL: case W_NS_SMOOTH: return Editable() && s.nsEnabled && !s.voiceEnhance;
         case W_AGC_LVL: return Editable() && s.agcEnabled;
         case W_GAIN: return Editable() && !s.agcEnabled;
         }
@@ -585,6 +590,8 @@ namespace
         }
         case W_AEC: Change([](Settings& s) { s.aecEnabled = !s.aecEnabled; }); break;
         case W_NS: Change([](Settings& s) { s.nsEnabled = !s.nsEnabled; }); break;
+        case W_NS_SMOOTH: Change([](Settings& s) { s.nsSmooth = !s.nsSmooth; }); break;
+        case W_VE: Change([](Settings& s) { s.voiceEnhance = !s.voiceEnhance; }); break;
         case W_AGC: Change([](Settings& s) { s.agcEnabled = !s.agcEnabled; }); break;
         case W_LIMITER: Change([](Settings& s) { s.limiterEnabled = !s.limiterEnabled; }); break;
         case W_AEC_LVL: if (segment >= 0) Change([=](Settings& s) { s.aecStrength = static_cast<uint32_t>(segment); }); break;
@@ -675,12 +682,12 @@ namespace
 
         // Processing card.
         ui::FillRound(dc, Sr(kCardL, kCardA, kCardR, kCardA + R_COUNT * kRowH + 12), S(8), t.card);
-        auto rowName = [&](int row, const wchar_t* name, int right = kSegL - 8) {
+        auto rowName = [&](int row, const wchar_t* name, bool enabled, int right = kSegL - 8) {
             SelectObject(dc, body);
             RECT r = RowRect(row);
             r.right = S(right);
-            ui::Text(dc, name, r, edit ? t.text : t.disabled);
-            if (row > 0 && row != R_ROOM)  // no line between echo cancellation and its room size
+            ui::Text(dc, name, r, enabled ? t.text : t.disabled);
+            if (row > 0)
             {
                 RECT line{RowRect(row).left, RowRect(row).top, RowRect(row).right, RowRect(row).top + 1};
                 HBRUSH b = CreateSolidBrush(t.line);
@@ -688,7 +695,15 @@ namespace
                 DeleteObject(b);
             }
         };
-        rowName(R_AEC, L"Echo cancellation");
+        // A few subtle words between a row's name and its switch.
+        auto rowHint = [&](int row, const wchar_t* text, int w, int left) {
+            SelectObject(dc, smallFont);
+            RECT d = RowRect(row);
+            d.left = S(left);
+            d.right = ControlRect(w).left - S(12);
+            ui::Text(dc, text, d, Enabled(w) ? t.subtle : t.disabled, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        };
+        rowName(R_AEC, L"Echo cancellation", edit);
         ui::DrawSegmented(dc, ControlRect(W_AEC_LVL), kStrength, SegValue(W_AEC_LVL), Enabled(W_AEC_LVL), false, smallFont, t, g_dpi);
         ui::DrawSwitch(dc, ControlRect(W_AEC), s.aecEnabled, edit, t, g_dpi);
         {
@@ -700,26 +715,33 @@ namespace
             ui::Text(dc, L"Room size", r, Enabled(W_AEC_ROOM) ? t.subtle : t.disabled, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             ui::DrawSegmented(dc, ControlRect(W_AEC_ROOM), kRoom, SegValue(W_AEC_ROOM), Enabled(W_AEC_ROOM), false, smallFont, t, g_dpi);
         }
-        rowName(R_NS, L"Noise suppression");
+        rowName(R_NS, L"Noise suppression", Enabled(W_NS));
         ui::DrawSegmented(dc, ControlRect(W_NS_LVL), kNsLevels, SegValue(W_NS_LVL), Enabled(W_NS_LVL), false, smallFont, t, g_dpi);
-        ui::DrawSwitch(dc, ControlRect(W_NS), s.nsEnabled, edit, t, g_dpi);
-        rowName(R_AGC, L"Automatic gain");
+        ui::DrawSwitch(dc, ControlRect(W_NS), s.nsEnabled, Enabled(W_NS), t, g_dpi);
+        {
+            // Sub-row of noise suppression, as "Room size" above.
+            SelectObject(dc, smallFont);
+            RECT r = RowRect(R_SMOOTH);
+            r.left += S(14);
+            r.right = S(100);
+            ui::Text(dc, L"Smooth", r, Enabled(W_NS_SMOOTH) ? t.subtle : t.disabled, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        rowHint(R_SMOOTH, L"less warbling in the remaining noise", W_NS_SMOOTH, 100);
+        ui::DrawSwitch(dc, ControlRect(W_NS_SMOOTH), s.nsSmooth, Enabled(W_NS_SMOOTH), t, g_dpi);
+        rowName(R_VE, L"Voice Enhance", edit, 136);
+        rowHint(R_VE, L"stronger, replaces noise suppression", W_VE, 136);
+        ui::DrawSwitch(dc, ControlRect(W_VE), s.voiceEnhance, edit, t, g_dpi);
+        rowName(R_AGC, L"Automatic gain", edit);
         ui::DrawSegmented(dc, ControlRect(W_AGC_LVL), kStrength, SegValue(W_AGC_LVL), Enabled(W_AGC_LVL), false, smallFont, t, g_dpi);
         ui::DrawSwitch(dc, ControlRect(W_AGC), s.agcEnabled, edit, t, g_dpi);
-        rowName(R_RUMBLE, L"Rumble filter");
+        rowName(R_RUMBLE, L"Rumble filter", edit);
         ui::DrawSegmented(dc, ControlRect(W_RUMBLE_LVL), kStrength, SegValue(W_RUMBLE_LVL), Enabled(W_RUMBLE_LVL), false, smallFont, t, g_dpi);
         ui::DrawSwitch(dc, ControlRect(W_RUMBLE), s.hpfEnabled, edit, t, g_dpi);
-        rowName(R_HISS, L"Hiss filter");
+        rowName(R_HISS, L"Hiss filter", edit);
         ui::DrawSegmented(dc, ControlRect(W_HISS_LVL), kStrength, SegValue(W_HISS_LVL), Enabled(W_HISS_LVL), false, smallFont, t, g_dpi);
         ui::DrawSwitch(dc, ControlRect(W_HISS), s.lpfEnabled, edit, t, g_dpi);
-        rowName(R_LIMITER, L"Limiter", 120);
-        {
-            SelectObject(dc, smallFont);
-            RECT d = RowRect(R_LIMITER);
-            d.left = S(120);
-            d.right = ControlRect(W_LIMITER).left - S(12);
-            ui::Text(dc, L"keeps peaks below \x2212" L"1 dBFS", d, edit ? t.subtle : t.disabled, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
+        rowName(R_LIMITER, L"Limiter", edit, 120);
+        rowHint(R_LIMITER, L"keeps peaks below \x2212" L"1 dBFS", W_LIMITER, 120);
         ui::DrawSwitch(dc, ControlRect(W_LIMITER), s.limiterEnabled, edit, t, g_dpi);
 
         // Microphone volume slider card.
@@ -758,8 +780,8 @@ namespace
         if (g_cues && GetFocus() == g_wnd && !ui::ListOpen())
         {
             RECT f = ControlRect(g_focus);
-            const bool pill = g_focus == W_CUSTOM || g_focus == W_AEC || g_focus == W_NS || g_focus == W_AGC || g_focus == W_RUMBLE ||
-                              g_focus == W_HISS || g_focus == W_LIMITER;
+            const bool pill = g_focus == W_CUSTOM || g_focus == W_AEC || g_focus == W_NS || g_focus == W_NS_SMOOTH || g_focus == W_VE ||
+                              g_focus == W_AGC || g_focus == W_RUMBLE || g_focus == W_HISS || g_focus == W_LIMITER;
             ui::DrawFocus(dc, f, pill ? (f.bottom - f.top) / 2 : S(6), t, g_dpi);
         }
 
@@ -787,7 +809,7 @@ namespace
                 return w;
             }
         }
-        for (int w : {W_AEC, W_NS, W_AGC, W_RUMBLE, W_HISS, W_LIMITER})
+        for (int w : {W_AEC, W_NS, W_NS_SMOOTH, W_VE, W_AGC, W_RUMBLE, W_HISS, W_LIMITER})
             if (HitToggleRow(w, p)) return w;
         RECT custom = Sr(300, 34, kW - kPad, 70);
         if (SelectedGuid() && PtInRect(&custom, p)) return W_CUSTOM;
@@ -808,7 +830,8 @@ namespace
     void Key(WPARAM vk)
     {
         if (ui::ListOpen()) { ui::ListKey(vk); return; }
-        if (!Enabled(g_focus)) MoveFocus(+1);
+        // Greyed out meanwhile (e.g. Voice Enhance switched on elsewhere): only move on, never act on the next control.
+        if (!Enabled(g_focus) && vk != VK_TAB) { MoveFocus(+1); return; }
         const bool shift = GetKeyState(VK_SHIFT) < 0;
         const bool seg = g_focus == W_AEC_LVL || g_focus == W_AEC_ROOM || g_focus == W_NS_LVL || g_focus == W_AGC_LVL ||
                          g_focus == W_RUMBLE_LVL || g_focus == W_HISS_LVL || g_focus == W_GAIN;

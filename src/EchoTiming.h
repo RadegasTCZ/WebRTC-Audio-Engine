@@ -93,7 +93,7 @@ public:
     // +13 ms and 59 dB removed, on microphones that were fine with the 8 ms margin before).
     static constexpr float kFloorMs = 8.0f;
     static constexpr float kFloorHystMs = 1.0f;   // capped ends only this far above the floor (no flipping on the limit)
-    static constexpr float kMaxDelayMs = 25.0f;     // fits the fixed 50 ms latency budget
+    static constexpr float kMaxDelayMs = 25.0f;     // fits the fixed 60 ms latency budget
     static constexpr float kAgreeMs = 1.0f;       // 3 results within this spread
     static constexpr int kAgreeCount = 3;
     static constexpr float kChangeMs = 3.0f;      // change only when the needed delay moves this much
