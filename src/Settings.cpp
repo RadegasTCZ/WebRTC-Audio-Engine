@@ -126,6 +126,9 @@ namespace
         read(L"HissLevel", s.lpfLevel);
         read(L"NsEnabled", s.nsEnabled);
         read(L"NsLevel", s.nsLevel);
+        read(L"NsSmooth", s.nsSmooth);
+        read(L"VoiceEnhance", s.voiceEnhance);
+        read(L"VoiceEnhanceResume", s.voiceEnhanceResume);
         read(L"GainMode", s.gainMode);
         read(L"AgcEnabled", s.agcEnabled);
         readInt(L"AgcHeadroomDb", s.agcHeadroomDb);
@@ -144,6 +147,9 @@ namespace
         s.hpfEnabled = s.hpfEnabled ? 1u : 0u;
         s.lpfEnabled = s.lpfEnabled ? 1u : 0u;
         s.nsEnabled = s.nsEnabled ? 1u : 0u;
+        s.nsSmooth = s.nsSmooth ? 1u : 0u;
+        s.voiceEnhance = s.voiceEnhance ? 1u : 0u;
+        if (s.voiceEnhanceResume > 2) s.voiceEnhanceResume = 0;
         s.agcEnabled = s.agcEnabled ? 1u : 0u;
         s.limiterEnabled = s.limiterEnabled ? 1u : 0u;
         s.aecEnabled = s.aecEnabled ? 1u : 0u;
@@ -162,10 +168,10 @@ namespace
 
     void Log(const wchar_t* who, const Settings& s) noexcept
     {
-        apolog::Write(L"[settings %s] bypass=%u rumble=%u/%u hiss=%u/%u ns=%u level=%u gainMode=%u agc=%u(%d/%d/%d/%d) limiter=%u aec=%u strength=%u room=%u",
-                      who, s.bypass, s.hpfEnabled, s.hpfLevel, s.lpfEnabled, s.lpfLevel, s.nsEnabled, s.nsLevel, s.gainMode, s.agcEnabled,
-                      s.agcHeadroomDb, s.agcMaxGainDb, s.agcSpeedDbPerSec, s.agcNoiseCeilingDbfs, s.limiterEnabled, s.aecEnabled,
-                      s.aecStrength, s.aecRoom);
+        apolog::Write(L"[settings %s] bypass=%u rumble=%u/%u hiss=%u/%u ns=%u level=%u smooth=%u voiceEnhance=%u gainMode=%u agc=%u(%d/%d/%d/%d) limiter=%u aec=%u strength=%u room=%u",
+                      who, s.bypass, s.hpfEnabled, s.hpfLevel, s.lpfEnabled, s.lpfLevel, s.nsEnabled, s.nsLevel, s.nsSmooth,
+                      s.voiceEnhance, s.gainMode, s.agcEnabled, s.agcHeadroomDb, s.agcMaxGainDb, s.agcSpeedDbPerSec, s.agcNoiseCeilingDbfs,
+                      s.limiterEnabled, s.aecEnabled, s.aecStrength, s.aecRoom);
     }
 
     std::atomic<bool> g_keyLost{false};  // the watched key was deleted: reopen it when it exists again
@@ -206,7 +212,7 @@ namespace
         }
         else
         {
-            // Coalesce bursts (the app writes ~17 values per change; a script may flip values in a loop): every
+            // Coalesce bursts (the app writes ~20 values per change; a script may flip values in a loop): every
             // value written during this pause is picked up by the one read below, so stages are rebuilt once.
             // Before taking the lock, so nobody waits on it meanwhile.
             Sleep(150);
@@ -267,7 +273,12 @@ Settings Settings::ReadFromRegistry(const wchar_t* device) noexcept
     Settings s;
     ReadValues(settings::kRegistryPath, s);           // defaults for every microphone
     if (IsDeviceCustom(device))
+    {
+        // Its own set may have been saved by v0.14.334 or older, which did not know these: missing there means off,
+        // not "as in the defaults".
+        s.nsSmooth = s.voiceEnhance = s.voiceEnhanceResume = 0;
         ReadValues(DevicePath(device).c_str(), s);    // this microphone's own values
+    }
     return Sanitised(s);
 }
 
@@ -294,6 +305,9 @@ LONG Settings::WriteToRegistry(const Settings& s, const wchar_t* device) noexcep
     put(L"HissLevel", s.lpfLevel);
     put(L"NsEnabled", s.nsEnabled);
     put(L"NsLevel", s.nsLevel);
+    put(L"NsSmooth", s.nsSmooth);
+    put(L"VoiceEnhance", s.voiceEnhance);
+    put(L"VoiceEnhanceResume", s.voiceEnhanceResume);
     put(L"GainMode", s.gainMode);
     put(L"AgcEnabled", s.agcEnabled);
     put(L"AgcHeadroomDb", static_cast<uint32_t>(s.agcHeadroomDb));

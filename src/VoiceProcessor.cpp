@@ -7,12 +7,13 @@
 #include <cstring>
 #include <numbers>
 #include "AecConfig.h"
+#include "Log.h"
+#include "SmoothNs.h"
 #include "api/audio/audio_processing.h"
 #include "api/audio/echo_canceller3_factory.h"
 #include "api/audio/echo_control.h"
 #include "api/environment/environment_factory.h"
 #include "modules/audio_processing/audio_buffer.h"
-#include "modules/audio_processing/ns/noise_suppressor.h"
 #include "speex/speex_resampler.h"
 
 static_assert(VoiceProcessor::kAecLatency % 3 == 0, "AEC stand-in delays each 16 kHz band by kAecLatency / 3");
@@ -47,6 +48,21 @@ namespace
         p.adaptSpeedDbPerSec = static_cast<float>(s.agcSpeedDbPerSec);
         p.noiseCeilingDbfs = static_cast<float>(s.agcNoiseCeilingDbfs);
         return p.Sanitised();
+    }
+
+    // What the noise suppressor does: the user's settings, or Voice Isolation's fixed ones.
+    struct NsPlan { bool on; int level; bool smooth; };
+    NsPlan NsFrom(const Settings& s) noexcept
+    {
+        if (s.voiceEnhance) return {true, VoiceProcessor::kNsLevels - 1, true};
+        return {s.nsEnabled != 0, static_cast<int>(s.nsLevel), s.nsSmooth != 0};
+    }
+
+    std::unique_ptr<VoiceEnhancer> LoadEnhancer() noexcept
+    {
+        auto e = VoiceEnhancer::Create();
+        if (!e) apolog::Write(L"[voice isolation] model not loaded (no memory?): smoothed 21 dB noise suppression only");
+        return e;
     }
 
     struct HookInstaller
@@ -148,6 +164,12 @@ void VoiceProcessor::RequestStageParams(const Settings& s)
         m_aecStrengthRequested = s.aecStrength;
         m_aecRoomRequested = s.aecRoom;
     }
+    if (s.voiceEnhance && !m_enhRequested)   // kept until the stream ends, also when it is switched off again
+        if (auto e = LoadEnhancer())
+        {
+            m_enhHandoff.Offer(e.release());
+            m_enhRequested = true;
+        }
 }
 
 std::vector<float> VoiceProcessor::TakeDump()
@@ -434,11 +456,15 @@ bool VoiceProcessor::Prepare(int channels, int sampleRate, const Settings& initi
         m_nsBuf[l] = newBuffer();
         webrtc::NsConfig c;
         c.target_level = static_cast<webrtc::NsConfig::SuppressionLevel>(l);
-        m_ns[l] = std::make_unique<webrtc::NoiseSuppressor>(c, static_cast<size_t>(kSampleRate), static_cast<size_t>(1));
+        m_ns[l] = std::make_unique<webrtc::SmoothNs>(c, static_cast<size_t>(kSampleRate), static_cast<size_t>(1));
     }
     for (auto& d : m_aecStandIn)
         d.Init(kAecLatency / 3);
     m_nsDry.Init(kNsLatency);
+    m_enhDry.Init(kEnhanceLatency);
+    m_enhHandoff.Clear();
+    m_enh = initial.voiceEnhance ? LoadEnhancer() : nullptr;
+    m_enhRequested = m_enh != nullptr;
 
     m_aecHandoff.Clear();
     m_aecStrengthRequested = initial.aecStrength;
@@ -481,7 +507,7 @@ bool VoiceProcessor::Prepare(int channels, int sampleRate, const Settings& initi
     m_agcGainDb.store(FiniteOr0(m_agc->LastGainDb()));
 
     m_settings = initial;
-    m_level = static_cast<int>(initial.nsLevel);
+    m_level = NsFrom(initial).level;
     for (int l = 0; l < settings::kFilterLevels; ++l)
     {
         m_hpf[l].Design(true, settings::kRumble[l].hz, settings::kRumble[l].order, kSampleRate);
@@ -522,6 +548,15 @@ void VoiceProcessor::Reset() noexcept
     m_hpfNext = m_lpfNext = -1;
     for (auto& d : m_aecStandIn) d.Clear();
     m_nsDry.Clear();
+    m_enhDry.Clear();
+    // Voice Isolation on from the start: heard from the first block. Otherwise it listens first (see ProcessBlock).
+    m_enhRunning = m_settings.voiceEnhance && m_enh;
+    m_enhWarm = 0;
+    if (m_enhRunning) m_enh->Reset();
+    m_enhMix.current = m_enhMix.target = m_enhRunning ? 1.0f : 0.0f;
+    m_noise.Reset();
+    m_noiseMix = {};
+    m_live.fill(false);
     if (m_limiter) m_limiter->Reset();
     m_pos = 0;
     m_nextLevel = -1;
@@ -532,7 +567,7 @@ void VoiceProcessor::Reset() noexcept
     m_gain.current = m_gain.target = InputGain(m_gainTargetDb, m_settings.agcEnabled != 0);
     m_hpfMix.current = m_hpfMix.target = m_settings.hpfEnabled ? 1.0f : 0.0f;
     m_lpfMix.current = m_lpfMix.target = m_settings.lpfEnabled ? 1.0f : 0.0f;
-    m_nsMix.current = m_nsMix.target = m_settings.nsEnabled ? 1.0f : 0.0f;
+    m_nsMix.current = m_nsMix.target = NsFrom(m_settings).on ? 1.0f : 0.0f;
     m_agcMix.current = m_agcMix.target = m_settings.agcEnabled ? 1.0f : 0.0f;
     m_limMix.current = m_limMix.target = m_settings.limiterEnabled ? 1.0f : 0.0f;
     m_wet.current = m_wet.target = m_settings.bypass ? 0.0f : 1.0f;
@@ -549,13 +584,14 @@ void VoiceProcessor::ApplySettings(const Settings& s) noexcept
         m_lpfNext = static_cast<int>(s.lpfLevel) != m_lpfLevel ? static_cast<int>(s.lpfLevel) : -1;
     m_hpfMix.target = s.hpfEnabled ? 1.0f : 0.0f;
     m_lpfMix.target = s.lpfEnabled ? 1.0f : 0.0f;
-    m_nsMix.target = s.nsEnabled ? 1.0f : 0.0f;
+    const NsPlan ns = NsFrom(s);
+    m_nsMix.target = ns.on ? 1.0f : 0.0f;
     m_agcMix.target = s.agcEnabled ? 1.0f : 0.0f;
     m_limMix.target = s.limiterEnabled ? 1.0f : 0.0f;
     m_wet.target = s.bypass ? 0.0f : 1.0f;
     m_gain.target = InputGain(m_gainTargetDb, s.agcEnabled != 0);  // AGC2 owns the level when on
-    if (static_cast<int>(s.nsLevel) != m_level && m_nextLevel < 0)
-        m_nextLevel = static_cast<int>(s.nsLevel);
+    if (ns.level != m_level && m_nextLevel < 0)
+        m_nextLevel = ns.level;
 }
 
 // ------------------------------------------------------------------ processing
@@ -566,6 +602,7 @@ void VoiceProcessor::ProcessBlock() noexcept
     // slots for freeing on a non-RT thread (the watcher empties those before every rebuild).
     m_agcHandoff.TakeInto(m_agc);
     m_aecHandoff.TakeInto(m_aec);
+    m_enhHandoff.TakeInto(m_enh);
 
     // Automatic echo timing: a new mic delay (from EchoTimingTick) starts at this block, crossfaded. The
     // output padding changes the other way when this block's first sample reaches the end of the chain
@@ -579,6 +616,8 @@ void VoiceProcessor::ProcessBlock() noexcept
 
     const float invCh = 1.0f / static_cast<float>(m_channels);
     m_mono.fill(0.0f);
+    std::copy_backward(m_live.begin(), m_live.end() - 1, m_live.end());
+    m_live[0] = false;
     for (auto& c : m_ch)
     {
         // Sanitize, apply the input gain (also in bypass: it is the volume control), delay, downmix.
@@ -589,6 +628,7 @@ void VoiceProcessor::ProcessBlock() noexcept
             // on purpose; the limiter at the end brings it back, so nothing is clipped here.
             const float x = c.in[i];
             c.in[i] = std::clamp(std::isfinite(x) ? x : 0.0f, -4.0f, 4.0f) * m_gain.At(i);
+            m_live[0] |= c.in[i] != 0.0f;
         }
         c.mic.Run(c.in.data(), delayFrom, delayTo);   // before everything, so bypass stays aligned
         for (int i = 0; i < kBlock; ++i)
@@ -665,10 +705,11 @@ void VoiceProcessor::ProcessBlock() noexcept
         for (int band = 0; band < kBands; ++band)
             m_aecStandIn[band].Run(b[band], b[band], kBandSize);  // same delay as AEC3 would add
     }
+    const bool smooth = NsFrom(m_settings).smooth;
     for (int l = 0; l < kNsLevels; ++l)
     {
         CopyBands(*m_cap, *m_nsBuf[l]);
-        m_ns[l]->Process(m_nsBuf[l].get());  // all levels keep their state current
+        m_ns[l]->Process(m_nsBuf[l].get(), smooth);  // all levels keep their state current
     }
     auto mergeTo = [](webrtc::AudioBuffer& buf, float* dst) {
         buf.MergeFrequencyBands();
@@ -686,6 +727,30 @@ void VoiceProcessor::ProcessBlock() noexcept
     for (int i = 0; i < kBlock; ++i)
         m_voice[i] = m_d1[i] + m_nsMix.At(i) * (m_nsOut[i] - m_d1[i]);
 
+    // Voice Isolation: RNNoise hears the signal before NS and turns the NS output down. Switched on during a
+    // stream it first listens without being heard. Switched off it stops once it has faded out; its delay stays.
+    {
+        const bool want = m_settings.voiceEnhance && m_enh;
+        if (want && !m_enhRunning)
+        {
+            m_enh->Reset();
+            m_enhWarm = kEnhanceWarmup;
+            m_enhRunning = true;
+        }
+        m_enhMix.target = want && m_enhWarm == 0 ? 1.0f : 0.0f;
+        m_enhDry.Run(m_voice.data(), m_d2.data(), kBlock);
+        if (m_enhRunning)
+        {
+            m_enh->Process(m_postAec.data(), m_voice.data(), m_tmp.data());
+            for (int i = 0; i < kBlock; ++i)
+                m_voice[i] = m_d2[i] + m_enhMix.At(i) * (m_tmp[i] - m_d2[i]);
+            if (m_enhWarm > 0) --m_enhWarm;
+            if (!want) m_enhRunning = false;   // faded out in this block
+        }
+        else
+            m_voice = m_d2;
+    }
+
     // 4. AGC2 (always runs so its gain stays adapted; mixed in when enabled).
     std::memcpy(m_tmp.data(), m_voice.data(), sizeof(m_tmp));
     m_agc->Process(m_tmp.data());
@@ -698,6 +763,19 @@ void VoiceProcessor::ProcessBlock() noexcept
     m_limiterDb.store(m_limiter->LastReductionDb(), std::memory_order_relaxed);
     for (int i = 0; i < kBlock; ++i)
         m_voice[i] += m_limMix.At(i) * (m_tmp[i] - m_voice[i]);
+
+    // Comfort noise, only with Voice Isolation: enough that programs never get digital silence. Not while the
+    // microphone itself delivers digital silence (muted), so mute stays silent. This output block holds the
+    // sound of the input blocks 2 and 3 back (kAlgorithmLatency = 2.5 blocks; later by the mic delay, up to 25 ms,
+    // which does not matter at this level).
+    static_assert(kAlgorithmLatency > 2 * kBlock && kAlgorithmLatency < 3 * kBlock);
+    m_noiseMix.target = m_settings.voiceEnhance && (m_live[2] || m_live[3]) ? 1.0f : 0.0f;
+    if (m_noiseMix.current != 0.0f || m_noiseMix.target != 0.0f)
+    {
+        m_noise.Next(m_ns[kNsLevels - 1]->NoiseSpectrum(), m_tmp.data());
+        for (int i = 0; i < kBlock; ++i)
+            m_voice[i] += m_noiseMix.At(i) * m_tmp[i];
+    }
 
     // Watchdog: the inputs are sanitised, so this should never fire; if a stage ever produces NaN/Inf
     // anyway, the apps get the latency-matched unprocessed mic for this block (clipped to full scale)
@@ -773,6 +851,8 @@ void VoiceProcessor::ProcessBlock() noexcept
     m_hpfMix.Finish();
     m_lpfMix.Finish();
     m_nsMix.Finish();
+    m_enhMix.Finish();
+    m_noiseMix.Finish();
     m_agcMix.Finish();
     m_limMix.Finish();
     m_wet.Finish();

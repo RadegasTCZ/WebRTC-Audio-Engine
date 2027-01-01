@@ -4,6 +4,12 @@
 #include "../src/VoiceProcessor.h"
 #include "../src/EchoTimeline.h"
 #include "../src/Telemetry.h"
+#include "../src/SmoothNs.h"
+#include "../src/VoiceEnhancer.h"
+#include "../third_party/rnnoise/detector.h"
+extern "C" float rnnoise_process_frame(struct DenoiseState* st, float* out, const float* in);   // upstream
+extern "C" void rnn_biquad(float* y, float mem[2], const float* x, const float* b, const float* a, int n);
+#include "modules/audio_processing/ns/noise_suppressor.h"
 #include "rtc_base/cpu_info.h"
 #include <memory>
 #include <string>
@@ -188,6 +194,445 @@ static void TestMeterSentinel()
     }
     EXPECT(validPlaying > 0, "no valid backlog while the reference flows");
     EXPECT(idleTicks > 0 && idleSentinel == idleTicks, "%d of %d idle meter(s) not \"not available\"", idleTicks - idleSentinel, idleTicks);
+}
+
+// ---- Voice Isolation (round 4) ----
+
+static void TestSmoothNs()
+{
+    std::printf("noise suppression: unsmoothed bit-identical to WebRTC's own; smoothed gains vary less over frequency\n");
+    const auto in = [] { auto s = Noise(48000 * 4, -40.0f, 21); AddBursts(s); return s; }();
+    for (int level = 0; level < 4; ++level)
+    {
+        webrtc::NsConfig c;
+        c.target_level = static_cast<webrtc::NsConfig::SuppressionLevel>(level);
+        webrtc::NoiseSuppressor theirs(c, 48000, 1);
+        webrtc::SmoothNs ours(c, 48000, 1), smooth(c, 48000, 1);
+        webrtc::AudioBuffer a(48000, 1, 48000, 1, 48000, 1), b(48000, 1, 48000, 1, 48000, 1), d(48000, 1, 48000, 1, 48000, 1);
+        bool same = true;
+        double plainVar = 0, smoothVar = 0;
+        for (int pos = 0; pos + 480 <= 48000 * 4; pos += 480)
+        {
+            for (auto* buf : {&a, &b, &d})
+            {
+                for (int i = 0; i < 480; ++i) buf->channels()[0][i] = 32768.0f * in[static_cast<size_t>(pos + i) * kCh];
+                buf->SplitIntoFrequencyBands();
+            }
+            theirs.Analyze(a); ours.Analyze(b); smooth.Analyze(d);
+            theirs.Process(&a); ours.Process(&b, false); smooth.Process(&d, true);
+            for (int band = 0; band < 3; ++band)
+                same &= std::memcmp(a.split_bands(0)[band], b.split_bands(0)[band], 160 * sizeof(float)) == 0;
+            // Musical noise = short-lived level jumps of the leftover noise: 2.5 ms levels in the pauses.
+            if (pos > 48000 * 2 && (pos / 12000) % 2 == 1 && (pos % 12000) > 3000)
+                for (int q = 0; q < 160; q += 40)
+                {
+                    double x = 0, y = 0;
+                    for (int i = q; i < q + 40; ++i)
+                    {
+                        x += std::pow(b.split_bands(0)[0][i], 2);
+                        y += std::pow(d.split_bands(0)[0][i], 2);
+                    }
+                    plainVar += x * x;
+                    smoothVar += y * y;
+                }
+        }
+        EXPECT(same, "level %d: output differs from webrtc::NoiseSuppressor", level);
+        EXPECT(std::isfinite(smoothVar) && smoothVar > 0 && smoothVar < plainVar,
+               "level %d: smoothing did not calm the leftover noise (%.3g vs %.3g)", level, smoothVar, plainVar);
+    }
+}
+
+static int LongestZeroRun(const std::vector<float>& s, size_t fromFrame)
+{
+    int run = 0, worst = 0;
+    for (size_t f = fromFrame; f < s.size() / kCh; ++f)
+    {
+        run = s[f * kCh] == 0.0f ? run + 1 : 0;
+        worst = std::max(worst, run);
+    }
+    return worst;
+}
+
+static Settings EnhanceOnly()
+{
+    Settings s{};
+    s.voiceEnhance = 1;
+    s.nsEnabled = s.hpfEnabled = s.lpfEnabled = s.agcEnabled = s.limiterEnabled = 0;
+    return s;
+}
+
+static void TestNoiseSwitch()
+{
+    std::printf("one switch for noise suppression and Voice Isolation: off = both, on = the one that was in use\n");
+    for (uint32_t ns = 0; ns < 2; ++ns)
+        for (uint32_t ve = 0; ve < 2; ++ve)
+        {
+            if (!ns && !ve) continue;
+            Settings s{};
+            s.nsEnabled = ns; s.voiceEnhance = ve;
+            for (int round = 0; round < 2; ++round)
+            {
+                s.SwitchNoise(false);
+                EXPECT(!s.nsEnabled && !s.voiceEnhance && !s.NoiseOn(), "ns %u ve %u: not off", ns, ve);
+                s.SwitchNoise(false);   // off twice must not forget
+                s.SwitchNoise(true);
+                EXPECT(s.nsEnabled == ns && s.voiceEnhance == ve && s.NoiseOn(), "ns %u ve %u: came back as ns %u ve %u", ns, ve, s.nsEnabled, s.voiceEnhance);
+                s.SwitchNoise(true);
+                EXPECT(s.voiceEnhance == ve, "on twice changed Voice Isolation");
+            }
+        }
+    Settings never{};
+    never.nsEnabled = 0;
+    never.SwitchNoise(true);
+    EXPECT(never.nsEnabled && !never.voiceEnhance, "Voice Isolation came on although it was never used");
+}
+
+// Settings in the registry. HKLM is redirected to a scratch key for this process only: the real settings are not touched.
+static void TestSettingsRegistry()
+{
+    std::printf("settings: old per-microphone sets, new values survive saving\n");
+    const wchar_t* const kScratch = L"Software\\WebrtcAudioEngine-ProcessorTests";
+    const wchar_t* const kMic = L"{00000000-1111-2222-3333-444444444444}";
+    RegDeleteTreeW(HKEY_CURRENT_USER, kScratch);
+    HKEY root = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kScratch, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &root, nullptr) != ERROR_SUCCESS ||
+        RegOverridePredefKey(HKEY_LOCAL_MACHINE, root) != ERROR_SUCCESS)
+    {
+        EXPECT(false, "no scratch key");
+        if (root) RegCloseKey(root);
+        return;
+    }
+    const auto put = [](const std::wstring& path, const wchar_t* name, DWORD v) {
+        HKEY k = nullptr;
+        RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &k, nullptr);
+        RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+        RegCloseKey(k);
+    };
+    const std::wstring base = settings::kRegistryPath, mic = base + L"\\Devices\\" + kMic;
+    // The defaults use the new features; this microphone's own set was saved by v0.14.334, which did not know them.
+    put(base, L"VoiceEnhance", 1); put(base, L"NsSmooth", 1); put(base, L"VoiceEnhanceResume", 1);
+    put(mic, L"Custom", 1); put(mic, L"NsEnabled", 0); put(mic, L"NsLevel", 2);
+    Settings s = Settings::ReadFromRegistry(kMic);
+    EXPECT(!s.nsEnabled && s.nsLevel == 2, "the microphone's own values were not read");
+    EXPECT(!s.voiceEnhance && !s.nsSmooth && !s.voiceEnhanceResume, "an old set took Voice Isolation %u / Smooth %u / resume %u from the defaults",
+           s.voiceEnhance, s.nsSmooth, s.voiceEnhanceResume);
+    // Without its own settings a microphone does follow the defaults.
+    put(mic, L"Custom", 0);
+    s = Settings::ReadFromRegistry(kMic);
+    EXPECT(s.voiceEnhance && s.nsSmooth, "a microphone without its own settings does not follow the defaults");
+    // Off in the tray, saved, read again (e.g. after a restart), on: everything as it was.
+    for (uint32_t ns = 0; ns < 2; ++ns)
+    {
+        Settings a{};
+        a.nsEnabled = ns; a.voiceEnhance = 1; a.nsSmooth = 1;
+        a.SwitchNoise(false);
+        EXPECT(Settings::WriteToRegistry(a) == ERROR_SUCCESS, "not saved");
+        Settings b = Settings::ReadFromRegistry();
+        EXPECT(b == a, "read back different");
+        b.SwitchNoise(true);
+        EXPECT(b.nsEnabled == ns && b.voiceEnhance && b.nsSmooth, "ns %u: came back as ns %u, Voice Isolation %u", ns, b.nsEnabled, b.voiceEnhance);
+    }
+    RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
+    RegCloseKey(root);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kScratch);
+}
+
+// The audio thread's stack belongs to Windows' audio process (512 KB by default there): stay far below it.
+static void TestStackUse()
+{
+    std::printf("Voice Isolation runs on a thread with only 128 KB of stack\n");
+    struct Work { VoiceProcessor vp; std::vector<float> x, y; Settings s; } w;
+    w.s = EnhanceOnly();
+    w.s.agcEnabled = w.s.limiterEnabled = w.s.hpfEnabled = w.s.lpfEnabled = 1;
+    w.vp.Prepare(kCh, 48000, w.s);
+    w.x = Noise(48000, -30.0f, 41);
+    w.y.resize(w.x.size());
+    const HANDLE t = CreateThread(nullptr, 128 * 1024, [](void* p) -> DWORD {
+        auto& k = *static_cast<Work*>(p);
+        for (size_t f = 0; f + 480 <= 48000; f += 480) k.vp.Process(&k.x[f * kCh], &k.y[f * kCh], 480, k.s);
+        return 7;
+    }, &w, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    DWORD code = 0;
+    if (t) { WaitForSingleObject(t, INFINITE); GetExitCodeThread(t, &code); CloseHandle(t); }
+    EXPECT(code == 7 && AllFinite(w.y), "did not finish (a stack overflow ends the whole test program)");
+}
+
+// Our two-input version must BE RNNoise: with the same sound on both inputs (the processed one 10 ms later, as RNNoise
+// delays it inside), every sample equals upstream's rnnoise_process_frame.
+static void TestSplitRnnoise()
+{
+    std::printf("RNNoise with two inputs = upstream's rnnoise_process_frame, bit for bit\n");
+    const HRSRC res = FindResourceW(nullptr, L"RNNOISE_LIGHT", MAKEINTRESOURCEW(10));
+    const void* model = res ? LockResource(LoadResource(nullptr, res)) : nullptr;
+    EXPECT(model != nullptr, "no model");
+    if (!model) return;
+    const int size = static_cast<int>(SizeofResource(nullptr, res));
+    std::vector<char> whole(static_cast<size_t>(rnn_detect_size())), listen(whole.size()), signal(whole.size());
+    for (auto* s : {&whole, &listen, &signal}) EXPECT(rnn_detect_init(s->data(), model, size) == 0, "init failed");
+    std::mt19937 rng(77);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> prev(480, 0.0f), x(480), a(480), b(480);
+    int different = 0;
+    double energy = 0;
+    size_t t = 0;
+    for (int block = 0; block < 1000; ++block)
+    {
+        // silence, a voice-like sound with pauses, noise that comes and goes, clicks
+        for (auto& v : x)
+        {
+            double s = 0;
+            if (block > 20 && block % 200 < 130)
+                for (int h = 1; h <= 20; ++h) s += 2000.0 / h * std::sin(2 * 3.14159265 * (120.0 + block / 20) * h * t / 48000.0);
+            if (block > 20 && block % 300 < 250) s += 100.0f * g(rng);
+            if (block > 20 && block % 37 == 0) s += 5000.0f * g(rng) * std::exp(-static_cast<double>(t % 480) / 100.0);
+            v = static_cast<float>(s);
+            ++t;
+        }
+        const float pa = rnnoise_process_frame(reinterpret_cast<struct DenoiseState*>(whole.data()), a.data(), x.data());
+        const float pb = rnn_split_process(listen.data(), signal.data(), x.data(), prev.data(), b.data());
+        if (pa != pb || std::memcmp(a.data(), b.data(), 480 * sizeof(float)) != 0) ++different;
+        for (float v : a) energy += v * v;
+        prev = x;
+    }
+    EXPECT(different == 0 && energy > 0, "%d of 1000 blocks differ (energy %g)", different, energy);
+}
+
+static void TestVoiceEnhance()
+{
+    std::printf("Voice Isolation: RNNoise layer, model failure, live switching, comfort noise, mute, bypass\n");
+    const int frames = 48000 * 6;
+    const size_t half = static_cast<size_t>(frames / 2) * kCh;
+    const auto noise = Noise(frames, -45.0f, 31);
+    const std::vector<float> zeros(noise.size(), 0.0f);
+    Settings off = EnhanceOnly(), on = off;
+    off.voiceEnhance = 0;
+    Settings ns21 = off;
+    ns21.nsEnabled = 1; ns21.nsLevel = 3; ns21.nsSmooth = 1;
+
+    // The layer alone: a pure delay of 480 for sound it calls speech or silence, the limits, no NaN.
+    {
+        auto e = VoiceEnhancer::Create();
+        EXPECT(e != nullptr, "the model did not load");
+        if (!e) return;
+        std::vector<float> x(480 * 400), y(x.size());
+        std::mt19937 rng(5);
+        std::normal_distribution<float> g(0.0f, 0.01f);
+        for (auto& v : x) v = g(rng);
+        const std::vector<float> silence(480, 0.0f);
+        for (size_t p = 0; p < x.size(); p += 480) e->Process(silence.data(), &x[p], &y[p]);   // silence = gains 1
+        std::vector<float> hp(x.size());   // RNNoise's own high-pass (its rnn_biquad)
+        const float ha[2] = {-1.99599f, 0.99600f}, hb[2] = {-2, 1};
+        float mem[2] = {};
+        for (size_t i = 0; i < x.size(); ++i) hp[i] = x[i] * 32768.0f;
+        rnn_biquad(hp.data(), mem, hp.data(), hb, ha, static_cast<int>(hp.size()));
+        for (auto& v : hp) v /= 32768.0f;
+        float worst = 0;
+        for (size_t i = 960; i < x.size(); ++i) worst = std::max(worst, std::fabs(y[i] - hp[i - 480]));
+        EXPECT(worst < 1e-6f, "with gains of 1 the output differs from the delayed input by %g", worst);
+        // How far it turns down: no limit, so far more than the 40 dB it once stopped at in a pause.
+        // RNNoise hears "noise" or "voice" on its listening input, the sound it works on is always the same noise.
+        std::vector<float> voice(x.size());
+        for (size_t i = 0; i < voice.size(); ++i)
+            for (int h = 1; h <= 20; ++h)
+                voice[i] += static_cast<float>(0.05 / h * (0.6 + 0.4 * std::sin(2 * 3.14159265 * 3.0 * i / 48000.0)) *
+                                               std::sin(2 * 3.14159265 * 150.0 * h * i / 48000.0));
+        const auto feed = [&](const std::vector<float>& detect, int blocks) {
+            for (int b = 0; b < blocks; ++b) e->Process(&detect[b * 480], &x[b * 480], &y[b * 480]);
+        };
+        const auto cut = [&](int b0, int b1) {
+            double in = 0, out = 0;
+            for (int i = b0 * 480; i < b1 * 480; ++i) { in += x[i - 480] * x[i - 480]; out += y[i] * y[i]; }
+            return 10 * std::log10(in / out);
+        };
+        e->Reset();
+        feed(x, 400);
+        const double early = cut(15, 20), pause = cut(200, 400);
+        feed(voice, 100);
+        const double talk = cut(50, 100);
+        feed(x, 400);
+        const double after = cut(15, 20), later = cut(200, 400);
+        std::printf("    steady noise turned down %.1f dB at first, %.1f in a pause; %.1f during voice, %.1f just after it, %.1f in the next pause\n",
+                    early, pause, talk, after, later);
+        EXPECT(after > 19.0, "only %.1f dB after voice", after);
+        // Straight after a start RNNoise is less sure about this endless artificial noise: it wants about 30 dB.
+        // After voice it is sure.
+        EXPECT(pause > 22.0, "first pause %.1f dB", pause);
+        EXPECT(later > 45.0, "pause after voice %.1f dB", later);
+        // New voice after a pause: the gains open as soon as the voice is noticed.
+        double worstCut = 0;
+        for (int block = 0; block < 100; ++block)
+        {
+            e->Process(&voice[block * 480], &x[block * 480], &y[block * 480]);
+            if (block >= 12) worstCut = std::max(worstCut, cut(block, block + 1));
+        }
+        std::printf("    voice back after a pause: at most %.1f dB down from 120 ms on\n", worstCut);
+        EXPECT(worstCut < talk + 6.0, "still %.1f dB down 120 ms after the voice came back", worstCut);
+        // Key presses while someone talks: the bands are open for the voice, so they must close at once when a sudden
+        // sound comes in (upstream's energy compensation), not slide down over the whole click (11 dB without that).
+        {
+            std::vector<float> keys(480 * 400), mix(keys.size()), z(keys.size());
+            std::mt19937 rk(9);
+            std::normal_distribution<float> gk(0.0f, 0.25f);
+            for (size_t p = 48000; p + 4800 < keys.size(); p += 7300)
+                for (int i = 0; i < 2400; ++i) keys[p + i] = gk(rk) * std::exp(-i / 400.0f);
+            for (size_t i = 0; i < keys.size(); ++i) mix[i] = voice[i] + keys[i];
+            e->Reset();
+            for (size_t p = 0; p < keys.size(); p += 480) e->Process(&mix[p], &keys[p], &z[p]);
+            double in = 0, out = 0;
+            for (size_t i = 480; i < keys.size(); ++i) { in += keys[i - 480] * keys[i - 480]; out += z[i] * z[i]; }
+            const double keyCut = 10 * std::log10(in / out);
+            std::printf("    key presses during voice turned down %.1f dB\n", keyCut);
+            EXPECT(keyCut > 12.0, "key presses during voice only %.1f dB down", keyCut);
+        }
+        // One broken sample must not hold the gains down for good: silence opens them again only in a sane state.
+        for (const float value : {NAN, INFINITY, 1e30f})
+        {
+            std::vector<float> bad(480, 0.0f), z(480), tone(480 * 100);
+            bad[100] = value;
+            // A voice-like sound (harmonics of 150 Hz, 3 Hz loudness changes): turned down by the same little
+            // before and after.
+            for (size_t i = 0; i < tone.size(); ++i)
+                for (int h = 1; h <= 20; ++h)
+                    tone[i] += static_cast<float>(0.05 / h * (0.6 + 0.4 * std::sin(2 * 3.14159265 * 3.0 * i / 48000.0)) *
+                                                  std::sin(2 * 3.14159265 * 150.0 * h * i / 48000.0));
+            const auto level = [&] {
+                double sum = 0;
+                for (size_t p = 0; p < tone.size(); p += 480)
+                {
+                    e->Process(&tone[p], &tone[p], z.data());
+                    if (p >= tone.size() / 2) for (float v : z) sum += v * v;
+                }
+                return 10 * std::log10(sum / (tone.size() / 2) + 1e-30);
+            };
+            e->Reset();
+            const double before = level();
+            e->Process(bad.data(), &tone[0], z.data());
+            const double after = level();
+            EXPECT(std::isfinite(after) && std::fabs(after - before) < 1.0, "after one sample of %g: %.1f dB, before %.1f", value, after, before);
+        }
+    }
+
+    // On from the start: far below what 21 dB of noise suppression alone leaves.
+    const auto a = Run(noise, {480}, on), b = Run(noise, {480}, ns21);
+    const double ve = RmsDb(a, half, a.size()), ns = RmsDb(b, half, b.size());
+    std::printf("    steady noise -45 dBFS -> smoothed NS %.1f, Voice Isolation %.1f dBFS\n", ns, ve);
+    EXPECT(ve < ns - 12.0, "Voice Isolation leaves %.1f dBFS, NS alone %.1f", ve, ns);
+
+    // Without the model: exactly the smoothed 21 dB NS (plus comfort noise), although the NS switch is off.
+    {
+        VoiceEnhancer::s_failCreateForTest = true;
+        const auto c = Run(noise, {480}, on);
+        VoiceEnhancer::s_failCreateForTest = false;
+        std::vector<float> diff(c.size());
+        for (size_t i = 0; i < c.size(); ++i) diff[i] = c[i] - b[i];
+        const double d = RmsDb(diff, half, diff.size());
+        std::printf("    without the model: differs from the smoothed NS by %.1f dBFS (the comfort noise)\n", d);
+        EXPECT(std::fabs(d + 90.0) < 1.0, "difference %.1f dBFS, expected the -90 dBFS comfort noise", d);
+    }
+
+    // Switched on in the middle of a stream, model loaded by the watcher: heard after half a second, latency and
+    // timing unchanged; off again: exactly the plain delay. Also toggled quickly, with and without the model.
+    {
+        const auto tone = Sine(frames, 1000.0f, 0.1f);
+        for (int mode = 0; mode < 3; ++mode)   // 0 = once, 1 = quick toggling, 2 = quick, model never arrives
+        {
+            VoiceProcessor vp;
+            vp.Prepare(kCh, 48000, off);
+            std::vector<float> y(tone.size());
+            Settings s = off;
+            const int blocks = frames / 480;
+            for (int k = 0; k < blocks; ++k)
+            {
+                s.voiceEnhance = mode == 0 ? (k >= 100 && k < 400) : k < 400 && (k / 7) % 2;
+                if (mode != 2 && k == 110) vp.RequestStageParams(on);
+                const size_t o = static_cast<size_t>(k) * 480 * kCh;
+                vp.Process(&tone[o], &y[o], 480, s);
+                EXPECT(vp.LatencyFrames() == kLat, "latency changed to %d", vp.LatencyFrames());
+            }
+            float step = 0;
+            for (size_t i = static_cast<size_t>(kLat + 4800) * kCh; i < y.size(); i += kCh)
+                step = std::max(step, std::fabs(y[i] - y[i - kCh]));
+            const float clean = 0.1f * 2.0f * 3.14159265f * 1000.0f / 48000.0f;
+            EXPECT(AllFinite(y) && step < 1.5f * clean, "mode %d: click while switching (step %.4f, clean %.4f)", mode, step, clean);
+            const auto plain = Run(tone, {480}, off);
+            const size_t late = static_cast<size_t>(420 * 480 + kLat) * kCh;
+            EXPECT(std::memcmp(&y[late], &plain[late], (y.size() - late) * sizeof(float)) == 0,
+                   "mode %d: switched off again, the sound is not the same as if it had never been on", mode);
+        }
+        // The layer really arrives: noise gets quieter 0.5 s after the model was handed over, not before.
+        VoiceProcessor vp;
+        vp.Prepare(kCh, 48000, off);
+        std::vector<float> y(noise.size());
+        // Two loops on purpose: MSVC 14.52.37025 /O2 drops the first 200 rounds of a single loop that has both
+        // "if (k == 200)" and "k >= 200 ? on : off" (seen in the machine code, 2026-12-31).
+        const auto run = [&](int k0, int k1, const Settings& s) {
+            for (int k = k0; k < k1; ++k)
+                vp.Process(&noise[static_cast<size_t>(k) * 480 * kCh], &y[static_cast<size_t>(k) * 480 * kCh], 480, s);
+        };
+        run(0, 200, off);
+        vp.RequestStageParams(on);
+        run(200, frames / 480, on);
+        const auto level = [&](int k0, int k1) { return RmsDb(y, static_cast<size_t>(k0) * 480 * kCh, static_cast<size_t>(k1) * 480 * kCh); };
+        std::printf("    switched on mid-stream: before %.1f, first half second %.1f, after %.1f dBFS\n", level(150, 200), level(215, 245), level(300, 600));
+        EXPECT(std::fabs(level(150, 200) + 48.2) < 1.0, "not the plain microphone before (%.1f dBFS)", level(150, 200));
+        EXPECT(level(215, 245) < level(150, 200) - 12.0, "the smoothed NS is not heard at once");
+        EXPECT(level(300, 600) < level(215, 245) - 12.0, "the RNNoise layer never arrived");
+    }
+
+    // Comfort noise: a live but extremely quiet microphone never gives digital silence, and gets -90 dBFS.
+    {
+        const auto quiet = Noise(frames, -150.0f, 33);
+        const auto y = Run(quiet, {480}, on);
+        const double level = RmsDb(y, half, y.size());
+        const int zerosRun = LongestZeroRun(y, static_cast<size_t>(kLat) + 960);
+        std::printf("    very quiet mic: output %.1f dBFS, longest run of zeros %d samples\n", level, zerosRun);
+        EXPECT(std::fabs(level + 90.0) < 0.5, "comfort noise at %.1f dBFS", level);
+        EXPECT(zerosRun < 48, "%d zeros in a row", zerosRun);
+        const auto without = Run(quiet, {480}, ns21);
+        EXPECT(RmsDb(without, half, without.size()) < -120.0, "comfort noise although Voice Isolation is off");
+        // The same as 16-bit samples, as programs may get it: half a step is about -96 dBFS, so it survives.
+        int run = 0, worst = 0;
+        for (size_t i = half; i < y.size(); i += kCh) { run = std::lround(y[i] * 32767.0f) == 0 ? run + 1 : 0; worst = std::max(worst, run); }
+        std::printf("    as 16-bit samples: longest run of zeros %.1f ms\n", worst / 48.0);
+        EXPECT(worst < 48 * 5, "%.1f ms of zeros in 16 bit", worst / 48.0);
+    }
+    // Mute (Windows or in the microphone) stays silent; the noise ends with the sound, and comes back with it.
+    {
+        const auto hw = Run(zeros, {480}, on);
+        EXPECT(LongestZeroRun(hw, 0) == frames, "a silent microphone does not give pure silence");
+        VoiceProcessor vp;
+        vp.Prepare(kCh, 48000, on);
+        std::vector<float> y(noise.size());
+        for (int k = 0; k < frames / 480; ++k)
+        {
+            const size_t o = static_cast<size_t>(k) * 480 * kCh;
+            vp.Process(&noise[o], &y[o], 480, on, k >= 200 && k < 400 ? VoiceProcessor::kMutedDb : 0.0f);
+        }
+        const double muted = RmsDb(y, static_cast<size_t>(230) * 480 * kCh, static_cast<size_t>(400) * 480 * kCh);
+        const double back = RmsDb(y, static_cast<size_t>(420) * 480 * kCh, static_cast<size_t>(600) * 480 * kCh);
+        std::printf("    muted in Windows: %.1f dBFS, after unmuting %.1f dBFS\n", muted, back);
+        EXPECT(muted < -140.0, "muted output %.1f dBFS", muted);
+        EXPECT(back > -91.0, "nothing came back after unmuting (%.1f dBFS)", back);
+    }
+    // Bypass stays an exact delay.
+    {
+        Settings byp = on;
+        byp.bypass = 1;
+        const auto y = Run(noise, {441}, byp);
+        const size_t lag = static_cast<size_t>(kLat) * kCh;
+        EXPECT(std::memcmp(&y[lag], &noise[0], (y.size() - lag) * sizeof(float)) == 0, "bypass is not a pure delay");
+    }
+    // Every switch at random while a tone plays: finite, no clicks.
+    {
+        const auto tone = Sine(frames, 1000.0f, 0.1f);
+        const auto y = Run(tone, {441}, on, false, [](int k, Settings& s) {
+            s.voiceEnhance = (k / 9) % 2; s.nsSmooth = (k / 4) % 2; s.nsEnabled = (k / 11) % 2;
+            s.nsLevel = static_cast<uint32_t>((k / 5) % 4); s.bypass = (k / 23) % 2; s.agcEnabled = 0;
+        });
+        float step = 0;
+        for (size_t i = static_cast<size_t>(kLat + 4800) * kCh; i < y.size(); i += kCh) step = std::max(step, std::fabs(y[i] - y[i - kCh]));
+        EXPECT(AllFinite(y) && step < 3.0f * 0.1f * 2.0f * 3.14159265f * 1000.0f / 48000.0f, "click while switching everything (step %.4f)", step);
+    }
 }
 
 static void TestSlotClaim()
@@ -1055,6 +1500,8 @@ int main()
                 s.aecStrength = static_cast<uint32_t>(i % 3); // AEC3 rebuild
                 s.aecRoom = static_cast<uint32_t>((i / 3) % 3);
                 s.nsLevel = static_cast<uint32_t>(i % 4);
+                s.nsSmooth = static_cast<uint32_t>((i / 2) % 2);
+                s.voiceEnhance = static_cast<uint32_t>((i / 5) % 2);
                 settings::Publish(s);
                 VoiceProcessor::OnSettingsChanged(s);
                 ++changes;
@@ -1349,6 +1796,10 @@ int main()
         Settings noAec = all; noAec.aecEnabled = 0;
         bench("AEC switched off (reference kept)", noAec, true);
         bench("no speaker reference (no AEC3)", all, false);
+        Settings smooth = all; smooth.nsSmooth = 1;
+        bench("everything on, NS smoothed", smooth, true);
+        Settings enhance = all; enhance.voiceEnhance = 1;
+        bench("everything on, Voice Isolation", enhance, true);
         Settings noNs = all; noNs.nsEnabled = 0;
         bench("NS switched off", noNs, true);
         Settings none = all; none.aecEnabled = 0; none.nsEnabled = 0; none.agcEnabled = 0; none.hpfEnabled = 0; none.lpfEnabled = 0;
@@ -1667,6 +2118,12 @@ int main()
         EXPECT(vp.LatencyFrames() == kLat, "latency %d, expected the fixed %d", vp.LatencyFrames(), kLat);
     }
 
+    TestSmoothNs();
+    TestNoiseSwitch();
+    TestSettingsRegistry();
+    TestStackUse();
+    TestSplitRnnoise();
+    TestVoiceEnhance();
     TestSlideBeyondMicDelay();
     TestCappedFloor();
     TestGiveBackAmount();

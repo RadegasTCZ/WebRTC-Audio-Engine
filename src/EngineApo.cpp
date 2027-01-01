@@ -577,9 +577,9 @@ STDMETHODIMP CEngineApo::LockForProcess(UINT32 u32NumInputConnections, APO_CONNE
                     catch (...) { apolog::Write(L"[%s #%ld] diagnostics: out of memory, no recording", SlotName(), m_instanceId); }
                 }
             }
-            apolog::Write(L"[%s #%ld] NS %s: bypass=%u rumble=%u/%u hiss=%u/%u ns=%u level=%u channels=%u rate=%.0f%s maxFrames=%u latency=%d frames",
+            apolog::Write(L"[%s #%ld] NS %s: bypass=%u rumble=%u/%u hiss=%u/%u ns=%u level=%u smooth=%u voiceEnhance=%u channels=%u rate=%.0f%s maxFrames=%u latency=%d frames",
                           SlotName(), m_instanceId, ok ? L"ACTIVE" : L"off (unsupported format)", s.bypass, s.hpfEnabled,
-                          s.hpfLevel, s.lpfEnabled, s.lpfLevel, s.nsEnabled, s.nsLevel, m_channels, fmt.fFramesPerSecond,
+                          s.hpfLevel, s.lpfEnabled, s.lpfLevel, s.nsEnabled, s.nsLevel, s.nsSmooth, s.voiceEnhance, m_channels, fmt.fFramesPerSecond,
                           ok && m_proc.SampleRate() != VoiceProcessor::kSampleRate ? L" (resampled via 48 kHz)" : L"",
                           maxFrames, ok ? m_proc.LatencyFrames() : 0);
         }
@@ -1152,7 +1152,8 @@ STDMETHODIMP CEngineApo::GetControllableSystemEffectsList(AUDIO_SYSTEMEFFECT** e
         return E_OUTOFMEMORY;
     auto state = [](uint32_t on) { return on ? AUDIO_SYSTEMEFFECT_STATE_ON : AUDIO_SYSTEMEFFECT_STATE_OFF; };
     list[0] = {kEffectAec, TRUE, state(s.aecEnabled)};
-    list[1] = {kEffectNs, TRUE, state(s.nsEnabled)};
+    const uint32_t noise = s.NoiseOn() ? 1u : 0u;   // Voice Isolation replaces noise suppression: one entry in Windows
+    list[1] = {kEffectNs, TRUE, state(noise)};
     list[2] = {kEffectAgc, TRUE, state(s.agcEnabled)};
     *effects = list;
     *numEffects = 3;
@@ -1174,8 +1175,8 @@ STDMETHODIMP CEngineApo::GetControllableSystemEffectsList(AUDIO_SYSTEMEFFECT** e
             if (!kept) CloseHandle(dup);
         }
     }
-    apolog::Write(L"[%s #%ld] GetControllableSystemEffectsList -> AEC=%u NS=%u AGC=%u (event=%p)", SlotName(), m_instanceId,
-                  s.aecEnabled, s.nsEnabled, s.agcEnabled, event);
+    apolog::Write(L"[%s #%ld] GetControllableSystemEffectsList -> AEC=%u NS=%u (Voice Isolation=%u) AGC=%u (event=%p)", SlotName(), m_instanceId,
+                  s.aecEnabled, noise, s.voiceEnhance, s.agcEnabled, event);
     return S_OK;
 }
 
@@ -1187,7 +1188,12 @@ STDMETHODIMP CEngineApo::SetAudioSystemEffectState(GUID effectId, AUDIO_SYSTEMEF
     const uint32_t on = state == AUDIO_SYSTEMEFFECT_STATE_ON ? 1u : 0u;
     const wchar_t* name = L"?";
     if (IsEqualGUID(effectId, kEffectAec)) { s.aecEnabled = on; name = L"AEC"; }
-    else if (IsEqualGUID(effectId, kEffectNs)) { s.nsEnabled = on; name = L"NS"; }
+    else if (IsEqualGUID(effectId, kEffectNs))
+    {
+        // Shown as on while either is on: off switches both off, on brings back the one that was in use.
+        s.SwitchNoise(on != 0);
+        name = L"NS";
+    }
     else if (IsEqualGUID(effectId, kEffectAgc)) { s.agcEnabled = on; name = L"AGC"; }
     else return E_NOTFOUND;
     const LONG err = Settings::WriteToRegistry(s, scope);  // persists; the watcher applies it live
